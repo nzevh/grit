@@ -1,0 +1,434 @@
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <mutex>
+#include <condition_variable>
+#include <queue>
+#include <string>
+#include <termios.h>
+#include <thread>
+#include <unistd.h>
+#include <pthread.h>
+#include <sched.h>
+#include <sys/stat.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+
+#include "protocol_defs.hpp"
+#include "cobs_codec.hpp"
+#include "npu_engine.hpp"
+#include "terrain_mapper.hpp"
+
+using namespace neuma;
+
+static std::atomic<bool> g_running{true};
+
+static void sig_handler(int) {
+    g_running.store(false);
+}
+
+static void set_realtime_fifo_priority(int priority, const char* thread_name) {
+    sched_param sch{};
+    sch.sched_priority = priority;
+    if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sch) == 0) {
+        std::cout << "[RT] " << thread_name << " pinned to SCHED_FIFO priority " << priority << "\n";
+    }
+}
+
+static bool dir_exists(const char* path) {
+    struct stat sb{};
+    return (stat(path, &sb) == 0 && S_ISDIR(sb.st_mode));
+}
+
+static void read_luckfox_system_health(float& cpu_load_pct, float& temp_c, float& free_ram_mb) {
+    static uint64_t prev_total = 0, prev_idle = 0;
+    std::ifstream fstat("/proc/stat");
+    std::string cpu_lbl;
+    uint64_t user = 0, nice = 0, sys = 0, idle = 0, iowait = 0, irq = 0, softirq = 0;
+    if (fstat >> cpu_lbl >> user >> nice >> sys >> idle >> iowait >> irq >> softirq) {
+        uint64_t total = user + nice + sys + idle + iowait + irq + softirq;
+        uint64_t diff_total = total - prev_total;
+        uint64_t diff_idle  = idle - prev_idle;
+        if (diff_total > 0) {
+            cpu_load_pct = 100.0f * static_cast<float>(diff_total - diff_idle) / static_cast<float>(diff_total);
+        }
+        prev_total = total;
+        prev_idle  = idle;
+    }
+
+    std::ifstream ftemp("/sys/class/thermal/thermal_zone0/temp");
+    int millideg = 42000;
+    if (ftemp >> millideg) {
+        temp_c = static_cast<float>(millideg) / 1000.0f;
+    }
+
+    std::ifstream fmem("/proc/meminfo");
+    std::string key, unit;
+    uint64_t val_kb = 0;
+    while (fmem >> key >> val_kb >> unit) {
+        if (key == "MemAvailable:") {
+            free_ram_mb = static_cast<float>(val_kb) / 1024.0f;
+            break;
+        }
+    }
+}
+
+static int open_uart_921600(const char* dev_path) {
+    int fd = open(dev_path, O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if (fd < 0) return -1;
+
+    struct termios tty{};
+    if (tcgetattr(fd, &tty) != 0) {
+        close(fd);
+        return -1;
+    }
+
+    cfmakeraw(&tty);
+    cfsetispeed(&tty, B921600);
+    cfsetospeed(&tty, B921600);
+
+    tty.c_cflag |= (CLOCAL | CREAD | CS8);
+    tty.c_cflag &= ~(PARENB | CSTOPB | CRTSCTS);
+    tty.c_cc[VMIN]  = 0;
+    tty.c_cc[VTIME] = 0;
+
+    tcflush(fd, TCIOFLUSH);
+    if (tcsetattr(fd, TCSANOW, &tty) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void send_class_packet(int uart_fd, uint16_t& tx_seq, const ClassificationEvent& ev) {
+    if (uart_fd < 0) return;
+    ClassPayload payload{
+        .window_timestamp_us = ev.timestamp_us,
+        .class_id            = ev.class_id,
+        .confidence          = ev.confidence
+    };
+
+    uint8_t raw[3 + sizeof(ClassPayload) + 2];
+    raw[0] = static_cast<uint8_t>(MsgType::CLASS);
+    uint16_t seq = tx_seq++;
+    std::memcpy(&raw[1], &seq, 2);
+    std::memcpy(&raw[3], &payload, sizeof(payload));
+    uint16_t crc = CobsCodec::crc16Ccitt(raw, 3 + sizeof(ClassPayload));
+    std::memcpy(&raw[3 + sizeof(ClassPayload)], &crc, 2);
+
+    uint8_t encoded[64];
+    size_t enc_len = CobsCodec::encodeWithDelimiter(raw, sizeof(raw), encoded, sizeof(encoded));
+    if (enc_len > 0) {
+        ssize_t written = write(uart_fd, encoded, enc_len);
+        (void)written;
+    }
+}
+
+static void run_self_test(NpuEngine& npu, TerrainMapper& mapper, const std::string& out_dir) {
+    std::cout << "[SELF-TEST] Simulating 4m square loop with 15% ramp & 3.5cm step...\n";
+    float total_infer_ms = 0.0f;
+    int infer_count = 0;
+
+    for (int step = 0; step < 400; ++step) {
+        uint64_t ts_us = static_cast<uint64_t>(step) * 10000ULL;
+        float t = step * 0.01f;
+
+        PosePayload p{};
+        p.timestamp_us = ts_us;
+        p.x = 0.4f * t;
+        p.y = 0.0f;
+        p.z = (p.x > 0.5f && p.x < 1.2f) ? (p.x - 0.5f) * 0.15f : 0.0f;
+        p.yaw   = 0.0f;
+        p.pitch = (p.x > 0.5f && p.x < 1.2f) ? 0.15f : 0.0f;
+        p.roll  = 0.0f;
+        p.speed = 0.4f;
+        p.slip_score = 0.05f;
+        mapper.ingestPose(p);
+
+        if (step % 6 == 0) {
+            WindowPayload win{};
+            win.timestamp_us = ts_us;
+            int8_t amp = (p.x < 0.8f) ? 8 : 45;
+            for (int i = 0; i < 256; ++i) {
+                win.data[0][i] = (i & 1) ? amp : -amp;
+                win.data[1][i] = (i & 2) ? amp : -amp;
+                win.data[2][i] = amp;
+                win.data[3][i] = 15;
+                win.data[4][i] = 10;
+            }
+            ClassificationEvent ev{};
+            if (npu.infer(win, ev)) {
+                total_infer_ms += ev.infer_time_ms;
+                infer_count++;
+                mapper.ingestClassification(ev);
+            }
+
+            TofPayload tof{};
+            tof.timestamp_us = ts_us;
+            for (int z = 0; z < 64; ++z) {
+                tof.dist_mm[z] = 245;
+                tof.status[z]  = 5;
+            }
+            tof.us100_mm = (p.x > 1.3f) ? 280 : 1800;
+            tof.us100_temp_c = 26;
+            mapper.ingestTofAndUltrasonic(tof);
+        }
+    }
+
+    std::cout << "[SELF-TEST] Mean NPU Inference Latency: "
+              << (infer_count > 0 ? total_infer_ms / infer_count : 0.0f) << " ms/window\n";
+    mapper.exportPlyAndCsv(out_dir + "/neuma_map_raw", false);
+    mapper.applyReturnToStartCorrection(1.6f, 0.0f, 0.0f);
+    mapper.exportPlyAndCsv(out_dir + "/neuma_map_corrected", true);
+}
+
+int main(int argc, char** argv) {
+    std::signal(SIGINT, sig_handler);
+    std::signal(SIGTERM, sig_handler);
+
+    std::string uart_dev    = "/dev/ttyS3";
+    std::string model_path  = "/root/neuma/terrain_cnn_rv1106.rknn";
+    std::string out_dir     = dir_exists("/mnt/sdcard/neuma_maps") ? "/mnt/sdcard/neuma_maps" : "/root/neuma/maps";
+    std::string laptop_ip   = "172.32.0.100"; // Default Ubuntu RNDIS host IP
+    uint16_t    laptop_port = 9998;
+    bool        self_test   = false;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--uart" && i + 1 < argc)      uart_dev   = argv[++i];
+        if (arg == "--model" && i + 1 < argc)     model_path = argv[++i];
+        if (arg == "--out" && i + 1 < argc)       out_dir    = argv[++i];
+        if (arg == "--laptop-ip" && i + 1 < argc) laptop_ip  = argv[++i];
+        if (arg == "--self-test")                 self_test  = true;
+    }
+
+    const bool saving_to_sdcard = (out_dir.find("/mnt/sdcard") != std::string::npos);
+    std::cout << "[STORAGE] Output Dir: " << out_dir
+              << (saving_to_sdcard ? " (microSD Card - 5s snapshots enabled)\n"
+                                   : " (SPI NAND fallback - saving on exit only)\n");
+
+    NpuEngine npu;
+    if (!npu.init(model_path)) {
+        std::cerr << "[FATAL] Failed to initialize NPU engine.\n";
+        return 1;
+    }
+
+    TerrainMapper mapper;
+    if (self_test) {
+        run_self_test(npu, mapper, out_dir);
+        return 0;
+    }
+
+    int uart_fd = open_uart_921600(uart_dev.c_str());
+    if (uart_fd < 0) {
+        std::cerr << "[WARN] Could not open " << uart_dev << "\n";
+    } else {
+        std::cout << "[UART] Listening on " << uart_dev << " @ 921600 baud (COBS + CRC16)\n";
+    }
+
+    // Non-blocking UDP socket for streaming live telemetry & 5cm voxel deltas over USB RNDIS to Ubuntu PC
+    int udp_sock = socket(AF_INET, SOCK_DGRAM, 0);
+    sockaddr_in dest_addr{};
+    dest_addr.sin_family = AF_INET;
+    dest_addr.sin_port   = htons(laptop_port);
+    inet_aton(laptop_ip.c_str(), &dest_addr.sin_addr);
+
+    std::mutex win_mutex;
+    std::condition_variable win_cv;
+    std::queue<WindowPayload> win_queue;
+
+    std::mutex state_mutex;
+    ClassificationEvent latest_ev{};
+    PosePayload         latest_pose{};
+    SysDiagPayload      latest_esp_diag{};
+
+    uint16_t tx_seq = 0;
+    std::atomic<uint32_t> crc_drops{0}, rx_windows{0}, rx_poses{0}, rx_tofs{0};
+
+    // Thread 2: NPU Inference Worker (SCHED_FIFO Priority 75)
+    std::thread npu_thread([&]() {
+        set_realtime_fifo_priority(75, "NpuWorkerThread");
+        while (g_running.load()) {
+            WindowPayload win{};
+            {
+                std::unique_lock<std::mutex> lk(win_mutex);
+                win_cv.wait_for(lk, std::chrono::milliseconds(50), [&] {
+                    return !win_queue.empty() || !g_running.load();
+                });
+                if (!g_running.load() && win_queue.empty()) break;
+                if (win_queue.empty()) continue;
+                win = win_queue.front();
+                win_queue.pop();
+            }
+
+            ClassificationEvent ev{};
+            if (npu.infer(win, ev)) {
+                send_class_packet(uart_fd, tx_seq, ev);
+                mapper.ingestClassification(ev);
+                std::lock_guard<std::mutex> lk(state_mutex);
+                latest_ev = ev;
+            }
+        }
+    });
+
+    // Thread 3: Live RNDIS Telemetry Broadcaster & Periodic Map Exporter (SCHED_FIFO Priority 60)
+    std::thread export_thread([&]() {
+        set_realtime_fifo_priority(60, "TelemetryAndMapThread");
+        auto last_file_export = std::chrono::steady_clock::now();
+
+        while (g_running.load()) {
+            usleep(100000); // 10 Hz RNDIS telemetry stream to Ubuntu dashboard
+            float lf_cpu = 0.0f, lf_temp = 42.0f, lf_ram = 96.0f;
+            read_luckfox_system_health(lf_cpu, lf_temp, lf_ram);
+
+            ClassificationEvent ev_copy{};
+            PosePayload         pose_copy{};
+            SysDiagPayload      diag_copy{};
+            {
+                std::lock_guard<std::mutex> lk(state_mutex);
+                ev_copy   = latest_ev;
+                pose_copy = latest_pose;
+                diag_copy = latest_esp_diag;
+            }
+
+            auto deltas = mapper.popDirtyCells(32);
+
+            if (udp_sock >= 0) {
+                std::ostringstream ss;
+                ss << "{\"type\":\"neuma_dual_telemetry\","
+                   << "\"npu_class\":" << static_cast<int>(ev_copy.class_id) << ","
+                   << "\"npu_conf\":" << ev_copy.confidence << ","
+                   << "\"npu_ms\":" << ev_copy.infer_time_ms << ","
+                   << "\"probs\":[" << ev_copy.probs[0] << "," << ev_copy.probs[1] << ","
+                   << ev_copy.probs[2] << "," << ev_copy.probs[3] << "," << ev_copy.probs[4] << "],"
+                   << "\"lf_cpu\":" << lf_cpu << ",\"lf_temp\":" << lf_temp << ",\"lf_ram_mb\":" << lf_ram << ","
+                   << "\"rx_win\":" << rx_windows.load() << ",\"rx_pose\":" << rx_poses.load()
+                   << ",\"rx_tof\":" << rx_tofs.load() << ",\"crc_drops\":" << crc_drops.load() << ","
+                   << "\"mapped_cells\":" << mapper.mappedCellCount() << ","
+                   << "\"wheel_cells\":" << mapper.wheelCrossedCount() << ","
+                   << "\"z_drift\":" << mapper.zDriftOffsetM() << ","
+                   << "\"x\":" << pose_copy.x << ",\"y\":" << pose_copy.y << ",\"z\":" << pose_copy.z << ","
+                   << "\"yaw\":" << pose_copy.yaw << ",\"pitch\":" << pose_copy.pitch << ",\"roll\":" << pose_copy.roll << ","
+                   << "\"batt_v\":" << diag_copy.batt_volts << ",\"cur_l\":" << diag_copy.ina_left_amps
+                   << ",\"cur_r\":" << diag_copy.ina_right_amps << ",\"cur_ema\":" << diag_copy.current_ema_amps << ","
+                   << "\"pcnt_l\":" << diag_copy.pcnt_left_total << ",\"pcnt_r\":" << diag_copy.pcnt_right_total << ","
+                   << "\"pwm_l\":" << diag_copy.pwm_left_pct << ",\"pwm_r\":" << diag_copy.pwm_right_pct << ","
+                   << "\"rms_g\":" << diag_copy.accel_rms_g << ",\"imu_temp\":" << diag_copy.imu_temp_c << ","
+                   << "\"us100_mm\":" << diag_copy.us100_mm << ",\"us100_temp\":" << static_cast<int>(diag_copy.us100_temp_c) << ","
+                   << "\"rtt_us\":" << diag_copy.link_rtt_us << ",\"imu_ovf\":" << diag_copy.imu_fifo_overflows << ","
+                   << "\"cells\":[";
+                for (size_t i = 0; i < deltas.size(); ++i) {
+                    if (i > 0) ss << ",";
+                    ss << "[" << deltas[i].gx << "," << deltas[i].gy << "," << deltas[i].height_m << ","
+                       << static_cast<int>(deltas[i].dominant_class) << "," << deltas[i].roughness_g << "]";
+                }
+                ss << "]}";
+                std::string json_str = ss.str();
+                sendto(udp_sock, json_str.data(), json_str.size(), MSG_DONTWAIT,
+                       reinterpret_cast<const sockaddr*>(&dest_addr), sizeof(dest_addr));
+            }
+
+            auto now = std::chrono::steady_clock::now();
+            if (std::chrono::duration_cast<std::chrono::seconds>(now - last_file_export).count() >= 5) {
+                last_file_export = now;
+                std::cout << "[DAEMON] WIN=" << rx_windows.load() << " POSE=" << rx_poses.load()
+                          << " TOF=" << rx_tofs.load() << " MAPPED=" << mapper.mappedCellCount()
+                          << " CRC_DROPS=" << crc_drops.load() << "\n";
+                if (saving_to_sdcard && (rx_poses.load() > 0 || rx_tofs.load() > 0)) {
+                    mapper.exportPlyAndCsv(out_dir + "/neuma_map_raw", false);
+                }
+            }
+        }
+    });
+
+    // Thread 1: High-Speed UART COBS Receiver (SCHED_FIFO Priority 85)
+    set_realtime_fifo_priority(85, "UartLinkThread");
+
+    uint8_t rx_frame[1600];
+    size_t  rx_len = 0;
+    uint8_t read_chunk[512];
+
+    while (g_running.load()) {
+        if (uart_fd >= 0) {
+            ssize_t n = read(uart_fd, read_chunk, sizeof(read_chunk));
+            for (ssize_t i = 0; i < n; ++i) {
+                uint8_t b = read_chunk[i];
+                if (b == 0x00) {
+                    if (rx_len >= 5) {
+                        uint8_t decoded[1500];
+                        size_t dec_len = CobsCodec::decode(rx_frame, rx_len, decoded, sizeof(decoded));
+                        if (dec_len >= 5) {
+                            uint16_t rx_crc = 0;
+                            std::memcpy(&rx_crc, &decoded[dec_len - 2], 2);
+                            if (rx_crc == CobsCodec::crc16Ccitt(decoded, dec_len - 2)) {
+                                auto type = static_cast<MsgType>(decoded[0]);
+                                const uint8_t* pl = &decoded[3];
+                                const size_t pl_len = dec_len - 5;
+
+                                if (type == MsgType::WINDOW && pl_len == sizeof(WindowPayload)) {
+                                    WindowPayload w{};
+                                    std::memcpy(&w, pl, sizeof(w));
+                                    {
+                                        std::lock_guard<std::mutex> lk(win_mutex);
+                                        if (win_queue.size() >= 4) win_queue.pop();
+                                        win_queue.push(w);
+                                    }
+                                    win_cv.notify_one();
+                                    rx_windows++;
+                                } else if (type == MsgType::POSE && pl_len == sizeof(PosePayload)) {
+                                    PosePayload p{};
+                                    std::memcpy(&p, pl, sizeof(p));
+                                    mapper.ingestPose(p);
+                                    {
+                                        std::lock_guard<std::mutex> lk(state_mutex);
+                                        latest_pose = p;
+                                    }
+                                    rx_poses++;
+                                } else if (type == MsgType::TOF && pl_len == sizeof(TofPayload)) {
+                                    TofPayload t{};
+                                    std::memcpy(&t, pl, sizeof(t));
+                                    mapper.ingestTofAndUltrasonic(t);
+                                    rx_tofs++;
+                                } else if (type == MsgType::SYS_DIAG && pl_len == sizeof(SysDiagPayload)) {
+                                    std::lock_guard<std::mutex> lk(state_mutex);
+                                    std::memcpy(&latest_esp_diag, pl, sizeof(SysDiagPayload));
+                                }
+                            } else {
+                                crc_drops++;
+                            }
+                        } else {
+                            crc_drops++;
+                        }
+                    }
+                    rx_len = 0;
+                } else {
+                    if (rx_len < sizeof(rx_frame)) {
+                        rx_frame[rx_len++] = b;
+                    } else {
+                        rx_len = 0;
+                        crc_drops++;
+                    }
+                }
+            }
+        }
+        usleep(500);
+    }
+
+    npu_thread.join();
+    export_thread.join();
+    if (uart_fd >= 0) close(uart_fd);
+    if (udp_sock >= 0) close(udp_sock);
+
+    mapper.exportPlyAndCsv(out_dir + "/neuma_map_raw", false);
+    mapper.applyReturnToStartCorrection(0.0f, 0.0f, 0.0f);
+    mapper.exportPlyAndCsv(out_dir + "/neuma_map_corrected", true);
+    sync();
+    return 0;
+}

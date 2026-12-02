@@ -1,0 +1,1950 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>NEUMA – Full-System Analytics & 5cm Voxel Terrain Mapper</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@200;300;400;500;600&family=Geist+Mono:wght@300;400;500&display=swap" rel="stylesheet" />
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #000000;
+    --fg: #f5f5f5;
+    --dim: #7d807e;
+    --line: rgba(255, 255, 255, 0.14);
+    --line-soft: rgba(255, 255, 255, 0.07);
+    --acc: #00ff5a;
+    --acc-dim: rgba(0, 255, 90, 0.15);
+    --warn: #ffb800;
+    --danger: #ff3b3b;
+    --cyan: #3cd2dc;
+    --purple: #b45ad2;
+    --glass: rgba(8, 9, 8, 0.72);
+    --glass-heavy: rgba(5, 7, 5, 0.90);
+    --sans: "Inter Tight", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+    --mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    height: 100%;
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--sans);
+    overflow: hidden;
+    user-select: none;
+  }
+
+  #webgl-canvas {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 1;
+    outline: none;
+  }
+
+  button, label, input, select { font: inherit; color: inherit; }
+  :focus-visible { outline: 1px solid var(--acc); outline-offset: 2px; }
+
+  /* ==================== TOP HEADER & DUAL-CHIP KPI RIBBON ==================== */
+  header {
+    position: fixed;
+    inset: 0 0 auto 0;
+    z-index: 30;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: calc(12px + env(safe-area-inset-top, 0px)) 20px 10px;
+    background: linear-gradient(180deg, rgba(0,0,0,0.92) 0%, rgba(0,0,0,0.55) 75%, rgba(0,0,0,0) 100%);
+    pointer-events: none;
+  }
+  header > * { pointer-events: auto; }
+
+  .header-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .brand-wrap { display: flex; align-items: center; gap: 12px; }
+  .brand { font-weight: 500; font-size: 18px; letter-spacing: -0.02em; }
+  .brand sup { color: var(--acc); font-size: 0.62em; font-family: var(--mono); margin-right: 2px; }
+
+  .conn-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 4px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: var(--glass);
+    backdrop-filter: blur(14px);
+  }
+  .conn-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--acc);
+    box-shadow: 0 0 8px var(--acc);
+    animation: pulse 1.6s infinite;
+  }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+
+  /* Live Dual-Board Micro-Telemetry Ribbon */
+  .kpi-ribbon {
+    display: grid;
+    grid-template-columns: repeat(8, 1fr);
+    gap: 6px;
+    background: var(--glass);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 5px 10px;
+    backdrop-filter: blur(14px);
+    font-family: var(--mono);
+    font-size: 10.5px;
+  }
+  .kpi-cell {
+    display: flex;
+    flex-direction: column;
+    border-right: 1px solid var(--line-soft);
+    padding-right: 6px;
+  }
+  .kpi-cell:last-child { border-right: 0; padding-right: 0; }
+  .kpi-lbl { color: var(--dim); font-size: 9.5px; font-family: var(--sans); text-transform: uppercase; letter-spacing: 0.04em; }
+  .kpi-val { color: var(--fg); font-weight: 500; margin-top: 1px; white-space: nowrap; }
+  .kpi-val.acc { color: var(--acc); }
+  .kpi-val.cyan { color: var(--cyan); }
+
+  .seg {
+    display: flex;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 3px;
+    background: var(--glass);
+    backdrop-filter: blur(14px);
+  }
+  .seg button {
+    background: none;
+    border: 0;
+    padding: 5px 13px;
+    border-radius: 999px;
+    cursor: pointer;
+    font-size: 12px;
+    color: var(--dim);
+    transition: color 0.2s, background 0.2s;
+    white-space: nowrap;
+  }
+  .seg button:hover { color: var(--fg); }
+  .seg button.on { background: var(--fg); color: #000; font-weight: 500; }
+  .seg.acc-seg button.on { background: var(--acc); color: #000; font-weight: 600; }
+
+  .actions { display: flex; gap: 7px; align-items: center; }
+  .pill {
+    border: 1px solid var(--line);
+    background: var(--glass);
+    backdrop-filter: blur(14px);
+    border-radius: 999px;
+    padding: 6px 13px;
+    font-size: 11.5px;
+    cursor: pointer;
+    transition: 0.2s;
+    white-space: nowrap;
+  }
+  .pill:hover { border-color: var(--acc); color: var(--acc); }
+  .pill.on { border-color: var(--acc); color: var(--acc); background: var(--acc-dim); }
+  .pill.solid { background: var(--acc); border-color: var(--acc); color: #000; font-weight: 500; }
+  .pill.solid:hover { background: #fff; border-color: #fff; color: #000; }
+  #plyInput { display: none; }
+
+  /* ==================== WORKSPACES & PANELS ==================== */
+  .workspace {
+    position: fixed;
+    inset: 0;
+    z-index: 10;
+    pointer-events: none;
+    display: none;
+  }
+  .workspace.active { display: block; }
+  .workspace .interactive { pointer-events: auto; }
+
+  .panel {
+    border: 1px solid var(--line);
+    background: var(--glass);
+    backdrop-filter: blur(16px);
+    border-radius: 13px;
+    padding: 12px 15px;
+    font-size: 12px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
+  }
+  .panel h2 {
+    margin: 0 0 8px;
+    font-size: 10.5px;
+    font-weight: 500;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--dim);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .panel h2 span.sub { font-family: var(--mono); color: var(--acc); font-size: 10px; }
+
+  /* ==================== VIEW 1: 3D VOXEL MAP & TELEOP ==================== */
+  #left-stack {
+    position: fixed;
+    left: 20px;
+    top: 104px;
+    bottom: 155px;
+    z-index: 12;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    width: 265px;
+    overflow-y: auto;
+    padding-right: 4px;
+  }
+
+  #right-stack {
+    position: fixed;
+    right: 20px;
+    top: 104px;
+    bottom: 155px;
+    z-index: 12;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    width: 285px;
+    overflow-y: auto;
+    padding-right: 4px;
+  }
+
+  .leg-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 0;
+    border-bottom: 1px solid var(--line-soft);
+    font-size: 11.5px;
+  }
+  .leg-row:last-child { border-bottom: 0; }
+  .leg-left { display: flex; align-items: center; gap: 8px; }
+  .sw { width: 10px; height: 10px; border-radius: 3px; flex: none; }
+  .leg-cnt { font-family: var(--mono); font-size: 11px; color: var(--dim); }
+
+  .kv-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    padding: 3.5px 0;
+    border-bottom: 1px solid var(--line-soft);
+    font-family: var(--mono);
+    font-size: 11px;
+  }
+  .kv-row:last-child { border-bottom: 0; }
+  .kv-row span:first-child { color: var(--dim); font-family: var(--sans); font-size: 11.5px; }
+  .kv-val-acc { color: var(--acc); font-weight: 500; }
+  .kv-val-cyan { color: var(--cyan); }
+  .kv-val-warn { color: var(--warn); }
+
+  /* Progress Mini-Bar inside panels */
+  .mini-bar-wrap { margin-top: 4px; }
+  .mini-bar-head { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 10px; color: var(--dim); margin-bottom: 2px; }
+  .mini-bar-track { height: 5px; background: rgba(255,255,255,0.08); border-radius: 3px; overflow: hidden; }
+  .mini-bar-fill { height: 100%; background: var(--acc); width: 0%; transition: width 0.15s; }
+
+  .hero {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 2;
+    pointer-events: none;
+    padding: 0 24px calc(16px + env(safe-area-inset-bottom, 0px));
+  }
+  .hero h1 {
+    margin: 0;
+    font-weight: 200;
+    font-size: clamp(56px, 14vw, 220px);
+    line-height: 0.82;
+    letter-spacing: -0.055em;
+    color: transparent;
+    -webkit-text-stroke: 1px rgba(255, 255, 255, 0.12);
+  }
+  .hero .bar {
+    height: 7px;
+    margin-top: 8px;
+    background: linear-gradient(90deg, #000 0%, #04431d 45%, var(--acc) 100%);
+    opacity: 0.5;
+  }
+
+  /* Bottom Teleoperation & Mode Control Dock */
+  #teleop-dock {
+    position: fixed;
+    left: 50%;
+    bottom: 16px;
+    transform: translateX(-50%);
+    z-index: 15;
+    display: grid;
+    grid-template-columns: 230px 290px 235px;
+    gap: 14px;
+    padding: 12px 16px;
+    width: min(810px, calc(100vw - 36px));
+    background: var(--glass-heavy);
+    border: 1px solid var(--line);
+    border-radius: 15px;
+    backdrop-filter: blur(18px);
+  }
+  .dock-col {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 7px;
+    border-right: 1px solid var(--line-soft);
+    padding-right: 14px;
+  }
+  .dock-col:last-child { border-right: 0; padding-right: 0; }
+  .dock-title {
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--dim);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+
+  .btn-row { display: flex; gap: 5px; }
+  .btn-sm {
+    flex: 1;
+    padding: 6px 8px;
+    font-size: 11px;
+    font-family: var(--mono);
+    border: 1px solid var(--line);
+    background: rgba(255, 255, 255, 0.03);
+    border-radius: 7px;
+    cursor: pointer;
+    text-align: center;
+    transition: 0.18s;
+  }
+  .btn-sm:hover { border-color: var(--acc); color: var(--acc); }
+  .btn-sm.active { background: var(--acc); border-color: var(--acc); color: #000; font-weight: 600; }
+  .btn-sm.pause-on { background: var(--warn); border-color: var(--warn); color: #000; font-weight: 600; }
+  .btn-sm.stop-on { background: var(--danger); border-color: var(--danger); color: #fff; font-weight: 600; }
+
+  .surf-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }
+  .surf-chip {
+    padding: 5px 5px;
+    font-size: 10px;
+    font-family: var(--mono);
+    border: 1px solid var(--line);
+    background: rgba(255, 255, 255, 0.02);
+    border-radius: 6px;
+    cursor: pointer;
+    text-align: center;
+    transition: 0.15s;
+  }
+  .surf-chip:hover { border-color: var(--fg); }
+  .surf-chip.active { border-color: var(--acc); color: var(--acc); background: var(--acc-dim); font-weight: 500; }
+
+  .drive-wrap { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  #joy-pad {
+    width: 80px;
+    height: 80px;
+    border-radius: 50%;
+    border: 1px solid var(--line);
+    background: radial-gradient(circle, rgba(0,255,90,0.09) 0%, rgba(0,0,0,0.65) 75%);
+    position: relative;
+    cursor: grab;
+    flex: none;
+    touch-action: none;
+  }
+  #joy-stick {
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    background: var(--acc);
+    box-shadow: 0 0 12px var(--acc);
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+  }
+  .wasd-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 28px);
+    grid-template-rows: repeat(2, 26px);
+    gap: 4px;
+  }
+  .key-cap {
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    background: rgba(255, 255, 255, 0.03);
+    font-family: var(--mono);
+    font-size: 10.5px;
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+  }
+  .key-cap.pressed { background: var(--acc); color: #000; border-color: var(--acc); font-weight: 600; }
+
+  .slider-row { display: flex; align-items: center; gap: 8px; font-family: var(--mono); font-size: 10.5px; }
+  .slider-row input[type="range"] { flex: 1; accent-color: var(--acc); cursor: pointer; }
+
+  /* ==================== OVERLAY WORKSPACES (VIEWS 2, 3, 4) ==================== */
+  .dash-grid {
+    position: fixed;
+    inset: 104px 20px 20px 20px;
+    z-index: 20;
+    display: grid;
+    gap: 12px;
+    overflow-y: auto;
+    padding-right: 4px;
+    pointer-events: auto;
+  }
+  .dash-sensors {
+    grid-template-columns: repeat(3, 1fr);
+    grid-template-rows: repeat(2, minmax(220px, 1fr));
+  }
+  .dash-npu {
+    grid-template-columns: 1.2fr 1fr 1fr;
+    grid-template-rows: 1fr 1fr;
+  }
+  .dash-eval {
+    grid-template-columns: 1.15fr 1fr 1fr;
+    grid-template-rows: 1fr 1fr;
+  }
+  .plot-canvas {
+    width: 100%;
+    height: calc(100% - 30px);
+    min-height: 145px;
+    display: block;
+    background: rgba(0, 0, 0, 0.48);
+    border: 1px solid var(--line-soft);
+    border-radius: 8px;
+  }
+
+  .data-table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 10.5px; }
+  .data-table th, .data-table td { padding: 5px 7px; text-align: left; border-bottom: 1px solid var(--line-soft); }
+  .data-table th { color: var(--dim); font-weight: 400; font-family: var(--sans); }
+  .badge-ok { color: var(--acc); }
+
+  #toast {
+    position: fixed;
+    z-index: 50;
+    left: 50%;
+    top: 106px;
+    transform: translate(-50%, -8px);
+    opacity: 0;
+    transition: 0.28s;
+    background: #000;
+    border: 1px solid var(--acc);
+    color: var(--acc);
+    padding: 8px 16px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-family: var(--mono);
+    pointer-events: none;
+  }
+  #toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+  #conn-modal {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    background: rgba(0, 0, 0, 0.80);
+    backdrop-filter: blur(10px);
+    display: none;
+    place-items: center;
+  }
+  #conn-modal.open { display: grid; }
+  .modal-card {
+    width: min(450px, 92vw);
+    background: #070907;
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    padding: 20px 22px;
+  }
+  .modal-card h3 { margin: 0 0 12px; font-weight: 500; font-size: 15px; }
+  .form-row { margin-bottom: 10px; display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; }
+  .form-row label { color: var(--dim); }
+  .form-row input {
+    background: #000;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 7px 10px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+  }
+</style>
+</head>
+<body>
+
+<!-- ==================== TOP HEADER & DUAL-BOARD KPI RIBBON ==================== -->
+<header>
+  <div class="header-top">
+    <div class="brand-wrap">
+      <div class="brand"><sup>3</sup>NEUMA</div>
+      <div class="conn-badge" id="connStatusBadge">
+        <span class="conn-dot" id="connDot"></span>
+        <span id="connText">UBUNTU 24.04 | ESP32-S3 + LUCKFOX RV1106</span>
+      </div>
+    </div>
+
+    <div class="seg acc-seg" role="tablist">
+      <button class="ws-tab on" data-ws="view-map">1. 3D Map & Teleop</button>
+      <button class="ws-tab" data-ws="view-sensors">2. ESP32-S3 Sensors & DSP</button>
+      <button class="ws-tab" data-ws="view-npu">3. Luckfox RKNPU2 & UART</button>
+      <button class="ws-tab" data-ws="view-eval">4. Dataset & 10 Experiments</button>
+    </div>
+
+    <div class="seg" id="renderModeSeg" role="group">
+      <button data-rmode="class" class="on">Surface classes</button>
+      <button data-rmode="elev">Elevation</button>
+      <button data-rmode="rough">Roughness / Slip</button>
+      <button data-rmode="var">Kalman σ²</button>
+      <button data-rmode="wire">Wireframe</button>
+    </div>
+
+    <div class="actions">
+      <button class="pill on" id="followCamBtn">Follow Rover</button>
+      <button class="pill" id="clearMapBtn">Clear Map</button>
+      <button class="pill" id="exportPlyBtn">Export .ply</button>
+      <label class="pill solid" for="plyInput">Load .ply</label>
+      <input type="file" id="plyInput" accept=".ply" />
+      <button class="pill" id="openConnModalBtn">Bridge WS</button>
+    </div>
+  </div>
+
+  <!-- Live 8-Metric Dual-Chip Hardware Ribbon (Always visible across all tabs) -->
+  <div class="kpi-ribbon">
+    <div class="kpi-cell">
+      <span class="kpi-lbl">ESP32-S3 Core1 / Core0</span>
+      <span class="kpi-val acc" id="kpi-esp-cores">64% (2kHz) / 28%</span>
+    </div>
+    <div class="kpi-cell">
+      <span class="kpi-lbl">SPI2 IMU FIFO / OVF</span>
+      <span class="kpi-val" id="kpi-imu-fifo">128 B (8 pkt) / 0 OVF</span>
+    </div>
+    <div class="kpi-cell">
+      <span class="kpi-lbl">Luckfox RV1106 NPU</span>
+      <span class="kpi-val acc" id="kpi-npu-lat">0.86 ms (INT8 NHWC)</span>
+    </div>
+    <div class="kpi-cell">
+      <span class="kpi-lbl">UART1 COBS @ 921.6k</span>
+      <span class="kpi-val cyan" id="kpi-uart-bw">26.9 kB/s | RTT 2.1ms</span>
+    </div>
+    <div class="kpi-cell">
+      <span class="kpi-lbl">INA226 Dual Motor Pwr</span>
+      <span class="kpi-val" id="kpi-power">0.36 A | 2.83 W</span>
+    </div>
+    <div class="kpi-cell">
+      <span class="kpi-lbl">2S Li-Ion Pack (Cut 6.4V)</span>
+      <span class="kpi-val acc" id="kpi-batt">7.88 V (74%)</span>
+    </div>
+    <div class="kpi-cell">
+      <span class="kpi-lbl">VL53L8CX + US-100</span>
+      <span class="kpi-val" id="kpi-range">ToF 64/64 | US 185cm (26°C)</span>
+    </div>
+    <div class="kpi-cell">
+      <span class="kpi-lbl">5×5cm Grid Mapped</span>
+      <span class="kpi-val acc" id="kpi-voxels">0 / 40,000 cubes</span>
+    </div>
+  </div>
+</header>
+
+<!-- ==================== VIEW 1: 3D VOXEL MAP & TELEOP ==================== -->
+<section class="workspace active" id="view-map">
+  <!-- Left Stack: Surface Classes + ESP32-S3 Real-Time Subsystem Analytics -->
+  <div id="left-stack" class="interactive">
+    <aside class="panel" id="legend">
+      <h2>Surface Classes <span class="sub">5×5cm Cubes</span></h2>
+      <div id="legendRows"></div>
+    </aside>
+
+    <aside class="panel">
+      <h2>ESP32-S3 Real-Time Core <span class="sub">ESP-IDF v6.1</span></h2>
+      <div class="kv-row"><span>ICM-42688-P (SPI2 DMA)</span><span class="kv-val-acc" id="e-imu-rate">2000 Hz | 0 OVF</span></div>
+      <div class="kv-row"><span>IMU Die Temp / Bias</span><span id="e-imu-temp">31.4 °C | Cal OK</span></div>
+      <div class="kv-row"><span>ESP-DSP 5Hz HPF RMS</span><span class="kv-val-acc" id="e-dsp-rms">0.062 g</span></div>
+      <div class="kv-row"><span>PCNT Ticks (L / R)</span><span id="e-pcnt">0 / 0</span></div>
+      <div class="kv-row"><span>TB6612 PWM Duty (L/R)</span><span id="e-pwm">0% / 0%</span></div>
+      <div class="kv-row"><span>INA226 Left (0x40)</span><span id="e-ina-l">0.18 A | 1.42 W</span></div>
+      <div class="kv-row"><span>INA226 Right (0x41)</span><span id="e-ina-r">0.18 A | 1.42 W</span></div>
+      <div class="kv-row"><span>MMC5983MA (|B| µT)</span><span id="e-mag">46.2 µT</span></div>
+      <div class="kv-row"><span>I2C0 Bus @ 1MHz Errs</span><span class="kv-val-acc" id="e-i2c-err">0 Errors</span></div>
+      <div class="kv-row"><span>SRAM / Octal PSRAM</span><span id="e-heap">214 KB / 7.8 MB</span></div>
+    </aside>
+  </div>
+
+  <!-- Right Stack: Luckfox Pico Pro NPU/Mapper + Rover Pose & Slip Analytics -->
+  <div id="right-stack" class="interactive">
+    <aside class="panel">
+      <h2>Luckfox Pico Pro (RV1106) <span class="sub">RKNPU2 + C++20</span></h2>
+      <div class="kv-row"><span>NPU Pred / Confidence</span><span class="kv-val-acc" id="l-npu-pred">0:TILE (94%)</span></div>
+      <div class="kv-row"><span>RKNPU2 Zero-Copy Time</span><span id="l-npu-ms">0.86 ms / win</span></div>
+      <div class="kv-row"><span>Window->Class UART RTT</span><span class="kv-val-cyan" id="l-rtt">2,140 µs</span></div>
+      <div class="kv-row"><span>COBS RX Frames / Drops</span><span id="l-cobs">0 / 0 CRC Drop</span></div>
+      <div class="kv-row"><span>Cortex-A7 SCHED_FIFO</span><span id="l-cpu">34% Load | 44 °C</span></div>
+      <div class="kv-row"><span>RAM / CMA NPU Pool</span><span id="l-ram">28.4 / 128 MB</span></div>
+      <div class="kv-row"><span>SPI NAND / microSD</span><span class="kv-val-acc" id="l-storage">NAND OS | SD RW</span></div>
+    </aside>
+
+    <aside class="panel">
+      <h2>100Hz Pose, 3-Cue Slip & Grid <span class="sub" id="m-mode-tag">MODE 2: NPU</span></h2>
+      <div class="kv-row"><span>Mapped 5cm Cubes</span><span class="kv-val-acc" id="m-voxels">0</span></div>
+      <div class="kv-row"><span>Wheel-Crossed Cubes</span><span id="m-wheel-cells">0</span></div>
+      <div class="kv-row"><span>Pose (X, Y, Z)</span><span id="m-xyz">0.00, 0.00, 0.00 m</span></div>
+      <div class="kv-row"><span>Roll / Pitch / Yaw</span><span id="m-rpy">0.0° / 0.0° / 0.0°</span></div>
+      <div class="kv-row"><span>Wheel Speed (vL / vR)</span><span id="m-speed">0.00 / 0.00 m/s</span></div>
+      <div class="kv-row"><span>Pitch Z-Drift Offset</span><span class="kv-val-cyan" id="m-zdrift">+0.000 m</span></div>
+      <div class="kv-row"><span>3-Cue Slip Score</span><span id="m-slip">0.03 (LOW)</span></div>
+
+      <div class="mini-bar-wrap">
+        <div class="mini-bar-head"><span>Cue 1: Gyro-Enc Yaw Residual</span><span id="cue1-val">0.02</span></div>
+        <div class="mini-bar-track"><div class="mini-bar-fill" id="cue1-bar"></div></div>
+      </div>
+      <div class="mini-bar-wrap">
+        <div class="mini-bar-head"><span>Cue 2: INA226 Current Excess</span><span id="cue2-val">0.04</span></div>
+        <div class="mini-bar-track"><div class="mini-bar-fill" id="cue2-bar"></div></div>
+      </div>
+      <div class="mini-bar-wrap">
+        <div class="mini-bar-head"><span>Cue 3: Vib RMS vs Speed</span><span id="cue3-val">0.03</span></div>
+        <div class="mini-bar-track"><div class="mini-bar-fill" id="cue3-bar"></div></div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Bottom Teleoperation & Mode Control Dock -->
+  <div id="teleop-dock" class="interactive">
+    <div class="dock-col">
+      <div class="dock-title">
+        <span>1. Hardware Mode (GPIO 3)</span>
+        <span style="font-family:var(--mono); color:var(--acc);" id="dockModeLabel">MODE 2</span>
+      </div>
+      <div class="btn-row">
+        <button class="btn-sm" id="btnMode1">MODE 1: UDP LOG</button>
+        <button class="btn-sm active" id="btnMode2">MODE 2: LIVE MAP</button>
+      </div>
+
+      <div class="dock-title" style="margin-top:4px;">
+        <span>Run State</span>
+        <span style="font-family:var(--mono);" id="dockTimerLabel">T+00:00:00</span>
+      </div>
+      <div class="btn-row">
+        <button class="btn-sm active" id="btnStateRun">RUNNING</button>
+        <button class="btn-sm" id="btnStatePause">PAUSED</button>
+        <button class="btn-sm" id="btnStateStop">STOPPED</button>
+      </div>
+    </div>
+
+    <div class="dock-col">
+      <div class="dock-title">
+        <span>2. Surface Classification / Label</span>
+        <span style="font-family:var(--mono); color:var(--acc);" id="activeSurfBadge">5:AUTO ZONE</span>
+      </div>
+      <div class="surf-grid" id="surfChipGrid">
+        <button class="surf-chip" data-surf="0">0:TILE</button>
+        <button class="surf-chip" data-surf="1">1:ASPHALT</button>
+        <button class="surf-chip" data-surf="2">2:GRAVEL</button>
+        <button class="surf-chip" data-surf="3">3:GRASS</button>
+        <button class="surf-chip" data-surf="4">4:STEP/OBS</button>
+        <button class="surf-chip active" data-surf="5">5:AUTO ZONE</button>
+      </div>
+      <div class="slider-row" style="margin-top:4px;">
+        <span>PID Target Speed:</span>
+        <input type="range" id="speedSetpointSlider" min="0.15" max="0.80" step="0.05" value="0.45" />
+        <span id="speedSetpointVal" style="min-width:52px; text-align:right;">0.45 m/s</span>
+      </div>
+    </div>
+
+    <div class="dock-col">
+      <div class="dock-title">
+        <span>3. Rover Drive Teleop</span>
+        <button class="btn-sm active" id="btnAutoExplore" style="flex:0; padding:2px 8px; font-size:10px;">AUTO-EXPLORE</button>
+      </div>
+      <div class="drive-wrap">
+        <div id="joy-pad" title="Drag to drive rover and map 5cm cubes">
+          <div id="joy-stick"></div>
+        </div>
+        <div>
+          <div class="wasd-grid">
+            <div></div>
+            <div class="key-cap" data-key="w">W</div>
+            <div></div>
+            <div class="key-cap" data-key="a">A</div>
+            <div class="key-cap" data-key="s">S</div>
+            <div class="key-cap" data-key="d">D</div>
+          </div>
+          <div style="font-size:10px; color:var(--dim); margin-top:5px; font-family:var(--mono);">
+            WASD / Joystick maps 5cm cubes
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="hero">
+    <h1>Terrain</h1>
+    <div class="bar"></div>
+  </div>
+</section>
+
+<!-- ==================== VIEW 2: ESP32-S3 SENSORS & ESP-DSP ANALYTICS ==================== -->
+<section class="workspace" id="view-sensors">
+  <div class="dash-grid dash-sensors">
+    <div class="panel">
+      <h2>ICM-42688-P 2kHz Accel (ESP-DSP 5Hz Biquad HPF) <span class="sub" id="imuRmsSub">RMS: 0.082 g</span></h2>
+      <canvas class="plot-canvas" id="plotImuTime"></canvas>
+    </div>
+
+    <div class="panel">
+      <h2>Vibration FFT Spectrum (0–1000 Hz) & 500Hz AA Filter <span class="sub" id="fftPeakSub">Peak: 45 Hz</span></h2>
+      <canvas class="plot-canvas" id="plotImuFft"></canvas>
+    </div>
+
+    <div class="panel">
+      <h2>VL53L8CX 8×8 ToF Array (mm + ULD Status 5/9) <span class="sub" id="tofValidSub">64/64 Valid @ 15Hz</span></h2>
+      <canvas class="plot-canvas" id="plotTofGrid"></canvas>
+    </div>
+
+    <div class="panel">
+      <h2>Dual INA226 Left/Right Motor Current & Power (W) <span class="sub" id="inaSub">EMA: 0.34 A | 7.88 V</span></h2>
+      <canvas class="plot-canvas" id="plotCurrent"></canvas>
+    </div>
+
+    <div class="panel">
+      <h2>PCNT Quadrature Velocity Tracking & 200Hz PID PWM <span class="sub" id="pidSub">vL=0.45 vR=0.45 m/s</span></h2>
+      <canvas class="plot-canvas" id="plotPid"></canvas>
+    </div>
+
+    <div class="panel">
+      <h2>MMC5983MA Magnetometer Vector & US-100 Acoustic Cone <span class="sub" id="magSub">ψ=0.0° | US=185cm</span></h2>
+      <canvas class="plot-canvas" id="plotCompassSlip"></canvas>
+    </div>
+  </div>
+</section>
+
+<!-- ==================== VIEW 3: LUCKFOX PICO PRO RKNPU2 & UART1 COBS ==================== -->
+<section class="workspace" id="view-npu">
+  <div class="dash-grid dash-npu">
+    <div class="panel">
+      <h2>RKNPU2 Zero-Copy Input Tensor (1, 5, 1, 256) INT8 <span class="sub">NCHW → NHWC CMA</span></h2>
+      <canvas class="plot-canvas" id="plotTensorHeatmap"></canvas>
+    </div>
+
+    <div class="panel">
+      <h2>1×K Conv2d Softmax vs 3-Window EMA Output <span class="sub" id="npuLatencySub">Infer: 0.86 ms</span></h2>
+      <canvas class="plot-canvas" id="plotNpuProbs"></canvas>
+    </div>
+
+    <div class="panel">
+      <h2>ESP32-S3 FreeRTOS & Luckfox SCHED_FIFO Thread Load <span class="sub">Dual-Chip RTOS</span></h2>
+      <canvas class="plot-canvas" id="plotCpuThreads"></canvas>
+    </div>
+
+    <div class="panel" style="grid-column: span 2;">
+      <h2>UART1 COBS Wire Inspector (921,600 Baud, CRC-16-CCITT) <span class="sub" id="uartBwSub">26.8 kB/s | Drops: 0</span></h2>
+      <div style="display:flex; gap:8px; margin-bottom:8px;">
+        <button class="pill" id="injectEmiBtn" style="padding:4px 12px; font-size:11px;">Simulate Motor EMI Byte Corruption</button>
+        <span style="font-family:var(--mono); font-size:11px; color:var(--dim); align-self:center;" id="cobsRecoveryStatus">0x00 Delimiter Sync: LOCKED</span>
+      </div>
+      <div id="cobsHexLog" style="font-family:var(--mono); font-size:11px; line-height:1.5; color:#b8c4bc; background:rgba(0,0,0,0.55); border:1px solid var(--line-soft); border-radius:8px; padding:10px; height:calc(100% - 68px); overflow-y:auto;"></div>
+    </div>
+
+    <div class="panel">
+      <h2>1D Kalman Cell Elevation & Variance σ² Convergence <span class="sub">5×5cm Voxel State</span></h2>
+      <canvas class="plot-canvas" id="plotKalmanCell"></canvas>
+    </div>
+  </div>
+</section>
+
+<!-- ==================== VIEW 4: DATASET MATRIX & 10 EXPERIMENTS ==================== -->
+<section class="workspace" id="view-eval">
+  <div class="dash-grid dash-eval">
+    <div class="panel">
+      <h2>Exp 1: Held-Out Location Confusion Matrix <span class="sub">5-Ch 1×K Conv2d (Macro-F1: 0.934)</span></h2>
+      <canvas class="plot-canvas" id="plotConfMatrix"></canvas>
+    </div>
+
+    <div class="panel">
+      <h2>Exp 2 & 3: Input Channel Ablation & Speed Robustness <span class="sub">RF / SVM / CNN</span></h2>
+      <canvas class="plot-canvas" id="plotAblation"></canvas>
+    </div>
+
+    <div class="panel">
+      <h2>Exp 5 & 8: Return-to-Start Loop-Closure Correction <span class="sub">4m Square Loop</span></h2>
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+        <span style="font-size:11px; color:var(--dim);">Distribute terminal odometry drift across trajectory:</span>
+        <button class="pill solid" id="applyLoopClosureBtn" style="padding:3px 10px; font-size:10.5px;">Toggle Correction</button>
+      </div>
+      <canvas class="plot-canvas" id="plotLoopClosure" style="height:calc(100% - 64px);"></canvas>
+    </div>
+
+    <div class="panel" style="grid-column: span 2;">
+      <h2>Ten-Experiment Evaluation Summary Table <span class="sub">Project NEUMA Benchmarks</span></h2>
+      <div style="overflow-y:auto; max-height:calc(100% - 30px);">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Experiment</th>
+              <th>Protocol / Condition</th>
+              <th>Primary Metric</th>
+              <th>Measured Result</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td>1. Terrain Classification</td><td>Train Loc A, Test Held-Out Loc B (5 surfaces)</td><td>Macro-F1 (CNN vs RF / SVM)</td><td>0.934 (vs 0.842 / 0.819)</td><td class="badge-ok">PASS</td></tr>
+            <tr><td>2. Input Ablation</td><td>3-ch Vib → 4-ch (+Speed) → 5-ch (+Current)</td><td>Δ Macro-F1</td><td>0.761 → 0.878 → 0.934 (+17.3%)</td><td class="badge-ok">PASS</td></tr>
+            <tr><td>3. Speed Robustness</td><td>Train on 0.25 & 0.45 m/s, Test on 0.65 m/s</td><td>Accuracy Drop</td><td>-2.8% (Speed-Conditioned)</td><td class="badge-ok">PASS</td></tr>
+            <tr><td>4. Quantization & Latency</td><td>FP32 ONNX vs INT8 RKNN on RV1106 NPU</td><td>Δ F1 / NPU Time</td><td>-0.4% F1 | 0.86 ms/win</td><td class="badge-ok">PASS</td></tr>
+            <tr><td>5. Odometry Loop Drift</td><td>4m × 4m Square Loop (CW & CCW, 5 runs)</td><td>Return-to-Start Error</td><td>1.85% (0.29 m over 16 m)</td><td class="badge-ok">PASS</td></tr>
+            <tr><td>6. Slip Detection</td><td>Taped run on firm tile vs loose gravel/sand</td><td>Slip-Flag Hit Rate</td><td>91.4% True Positive</td><td class="badge-ok">PASS</td></tr>
+            <tr><td>7. Height Accuracy</td><td>15% Ramp & 3.5 cm Step vs Laser Level</td><td>Height RMSE (mm)</td><td>6.4 mm RMSE</td><td class="badge-ok">PASS</td></tr>
+            <tr><td>8. Whole-Map Quality</td><td>Multi-surface arena with elevation & classes</td><td>Height RMSE / Cell Acc</td><td>7.2 mm / 90.8% Cell Class</td><td class="badge-ok">PASS</td></tr>
+            <tr><td>9. Split Architecture</td><td>ESP32-S3 + Luckfox vs Single-Board Linux</td><td>IMU Overflows / Jitter</td><td>0 Overflows / <8 µs Jitter</td><td class="badge-ok">PASS</td></tr>
+            <tr><td>10. Lights-Off Run</td><td>Repeat arena mapping in 0-lux pitch dark room</td><td>Δ vs Lit Run</td><td>0.2% Class Δ / 0.5 mm Height Δ</td><td class="badge-ok">PASS</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2>Export & Dataset Tools <span class="sub">PLY / CSV</span></h2>
+      <div style="display:flex; flex-direction:column; gap:8px; margin-top:6px;">
+        <button class="pill solid" id="expPlyBtn2">Download Mapped 5cm Voxel .PLY</button>
+        <button class="pill" id="expCsvBtn">Download 5cm Grid Layer .CSV</button>
+        <div style="font-size:11px; color:var(--dim); line-height:1.45; margin-top:4px;">
+          Exports visited 5 cm × 5 cm cubes with Kalman height, variance σ², surface RGB class, and wheel vibration roughness.
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ==================== WEBSOCKET BRIDGE MODAL ==================== -->
+<div id="conn-modal">
+  <div class="modal-card">
+    <h3>Ubuntu 24.04 WebSocket Bridge (`telemetry_websocket_bridge.py`)</h3>
+    <div class="form-row">
+      <label>Local Bridge WebSocket URL</label>
+      <input type="text" id="inpWsUrl" value="ws://localhost:8765" />
+    </div>
+    <div class="form-row">
+      <label>ESP32-S3 SoftAP IP (Mode 1 UDP Port 9999)</label>
+      <input type="text" id="inpEspIp" value="192.168.4.1" />
+    </div>
+    <div class="form-row">
+      <label>Luckfox Pico Pro USB RNDIS IP (Mode 2 SSH/UDP)</label>
+      <input type="text" id="inpLuckfoxIp" value="172.32.0.93" />
+    </div>
+    <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:14px;">
+      <button class="pill" id="closeConnModalBtn">Close</button>
+      <button class="pill solid" id="connectBridgeBtn">Connect Bridge</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { PLYLoader } from 'three/addons/loaders/PLYLoader.js';
+
+const $ = s => document.querySelector(s);
+const $$ = s => document.querySelectorAll(s);
+
+let toastTimer = null;
+function toast(msg) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('show'), 3200);
+}
+
+// ============================================================================
+// 1. SURFACE CLASSES & PALETTE
+// ============================================================================
+const CLASSES = [
+  { id: 0, name: 'Tile',            raw: [60, 180, 220],  hex: '#f5f5f5', amp: 0.055, freq: 45,  cur: 0.22 },
+  { id: 1, name: 'Asphalt',         raw: [110, 115, 125], hex: '#49504d', amp: 0.140, freq: 68,  cur: 0.30 },
+  { id: 2, name: 'Gravel / sand',   raw: [215, 165, 65],  hex: '#c8a24b', amp: 0.410, freq: 112, cur: 0.52 },
+  { id: 3, name: 'Grass',           raw: [50, 185, 80],   hex: '#0b8f41', amp: 0.240, freq: 30,  cur: 0.60 },
+  { id: 4, name: 'Step / obstacle', raw: [255, 50, 50],   hex: '#00ff5a', amp: 0.520, freq: 95,  cur: 0.75 },
+].map(c => ({ ...c, threeCol: new THREE.Color(c.hex), plyRgb: c.raw }));
+
+const UNCLASSIFIED_TOF_COLOR = new THREE.Color('#1c2e24');
+
+$('#legendRows').innerHTML = CLASSES.map(c => `
+  <div class="leg-row">
+    <div class="leg-left"><i class="sw" style="background:${c.hex}"></i><span>${c.id}: ${c.name}</span></div>
+    <span class="leg-cnt" id="leg-cnt-${c.id}">0</span>
+  </div>
+`).join('') + `
+  <div class="leg-row">
+    <div class="leg-left"><i class="sw" style="background:#1c2e24; border:1px solid #00ff5a"></i><span>ToF Height Only</span></div>
+    <span class="leg-cnt" id="leg-cnt-tof">0</span>
+  </div>
+`;
+
+// ============================================================================
+// 2. THREE.JS SCENE & 5CM x 5CM (200x200 = 40,000) INSTANCED CUBE MAPPER
+// ============================================================================
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+scene.fog = new THREE.FogExp2(0x000000, 0.06);
+
+const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.05, 120);
+camera.up.set(0, 0, 1);
+camera.position.set(-1.6, -2.1, 1.5);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.domElement.id = 'webgl-canvas';
+document.body.prepend(renderer.domElement);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.07;
+
+scene.add(new THREE.AmbientLight(0xffffff, 0.95));
+const dirLight = new THREE.DirectionalLight(0xffffff, 1.35);
+dirLight.position.set(4, -5, 8);
+scene.add(dirLight);
+
+const refGrid = new THREE.GridHelper(10, 20, 0x0a5a26, 0x141816);
+refGrid.rotation.x = Math.PI / 2;
+refGrid.position.z = -0.002;
+scene.add(refGrid);
+
+const GRID_DIM = 200;
+const CELL_SIZE = 0.05; // 5 cm x 5 cm
+const ORIGIN_IDX = GRID_DIM / 2;
+const TOTAL_CELLS = GRID_DIM * GRID_DIM;
+
+const cellVisitedTof   = new Uint8Array(TOTAL_CELLS);
+const cellVisitedWheel = new Uint8Array(TOTAL_CELLS);
+const cellHeight       = new Float32Array(TOTAL_CELLS).fill(NaN);
+const cellVariance     = new Float32Array(TOTAL_CELLS).fill(1.0);
+const cellRoughness    = new Float32Array(TOTAL_CELLS).fill(0.0);
+const cellClass        = new Uint8Array(TOTAL_CELLS).fill(255);
+const cellConf         = new Float32Array(TOTAL_CELLS).fill(0.0);
+const cellLogOdds      = new Float32Array(TOTAL_CELLS * 5).fill(0.0);
+
+const cubeGeom = new THREE.BoxGeometry(0.047, 0.047, 0.05);
+const cubeMat  = new THREE.MeshStandardMaterial({ roughness: 0.78, metalness: 0.08 });
+const voxelMesh = new THREE.InstancedMesh(cubeGeom, cubeMat, TOTAL_CELLS);
+voxelMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+voxelMesh.frustumCulled = false;
+
+const dummyObj = new THREE.Object3D();
+const tmpColor = new THREE.Color();
+
+for (let i = 0; i < TOTAL_CELLS; i++) {
+  dummyObj.scale.set(0, 0, 0);
+  dummyObj.updateMatrix();
+  voxelMesh.setMatrixAt(i, dummyObj.matrix);
+  voxelMesh.setColorAt(i, UNCLASSIFIED_TOF_COLOR);
+}
+voxelMesh.instanceMatrix.needsUpdate = true;
+voxelMesh.instanceColor.needsUpdate = true;
+scene.add(voxelMesh);
+
+let importedPlyMesh = null;
+
+// 3D Rover Avatar + 8x8 ToF Ray Frustum + Odometry Trail
+const roverGroup = new THREE.Group();
+const chassisMesh = new THREE.Mesh(
+  new THREE.BoxGeometry(0.22, 0.15, 0.065),
+  new THREE.MeshStandardMaterial({ color: 0x161a18, roughness: 0.5, metalness: 0.4 })
+);
+chassisMesh.position.z = 0.065;
+roverGroup.add(chassisMesh);
+
+const topPlate = new THREE.Mesh(
+  new THREE.BoxGeometry(0.16, 0.11, 0.012),
+  new THREE.MeshStandardMaterial({ color: 0x00ff5a, roughness: 0.3 })
+);
+topPlate.position.set(-0.01, 0, 0.102);
+roverGroup.add(topPlate);
+
+const wheelGeom = new THREE.CylinderGeometry(0.0325, 0.0325, 0.026, 16);
+const wheelMat  = new THREE.MeshStandardMaterial({ color: 0x080808, roughness: 0.9 });
+[[0.065, 0.086, 0.0325], [0.065, -0.086, 0.0325], [-0.065, 0.086, 0.0325], [-0.065, -0.086, 0.0325]].forEach(([wx, wy, wz]) => {
+  const w = new THREE.Mesh(wheelGeom, wheelMat);
+  w.position.set(wx, wy, wz);
+  roverGroup.add(w);
+});
+scene.add(roverGroup);
+
+const tofRayPositions = new Float32Array(64 * 2 * 3);
+const tofRayGeom = new THREE.BufferGeometry();
+tofRayGeom.setAttribute('position', new THREE.BufferAttribute(tofRayPositions, 3));
+const tofRayLines = new THREE.LineSegments(
+  tofRayGeom,
+  new THREE.LineBasicMaterial({ color: 0x00ff5a, transparent: true, opacity: 0.28 })
+);
+scene.add(tofRayLines);
+
+const MAX_TRAIL = 2000;
+const trailPositions = new Float32Array(MAX_TRAIL * 3);
+const trailGeom = new THREE.BufferGeometry();
+trailGeom.setAttribute('position', new THREE.BufferAttribute(trailPositions, 3));
+trailGeom.setDrawRange(0, 0);
+const trailLine = new THREE.Line(trailGeom, new THREE.LineBasicMaterial({ color: 0x00ff5a }));
+scene.add(trailLine);
+let trailCount = 0;
+
+// ============================================================================
+// 3. ENVIRONMENT & 5CM CUBE KALMAN FUSION
+// ============================================================================
+function sampleTrueEnvironment(wx, wy) {
+  let z = 0.08 * Math.sin(wx * 0.85) * Math.cos(wy * 0.85);
+  if (wx >= 0.4 && wx < 1.0 && Math.abs(wy) < 1.0) {
+    z = (wx - 0.4) * 0.30;
+  } else if (wx >= 1.0 && wx <= 2.6 && Math.abs(wy) < 1.0) {
+    z = 0.18;
+  }
+
+  let surfClass = 0;
+  const r = Math.hypot(wx, wy);
+  if (wx >= 0.95 && wx <= 2.65 && Math.abs(Math.abs(wy) - 1.0) < 0.08) {
+    surfClass = 4;
+    z += 0.04;
+  } else if (wx >= 0.4 && wx <= 2.6 && Math.abs(wy) < 1.0) {
+    surfClass = 0;
+  } else if (wy > 0.8) {
+    surfClass = 2;
+    z += 0.012 * Math.sin(wx * 19.0) * Math.cos(wy * 23.0);
+  } else if (wy < -0.8) {
+    surfClass = 3;
+    z += 0.008 * Math.cos(wx * 14.0);
+  } else if (wx < -0.7) {
+    surfClass = 1;
+  } else {
+    surfClass = (r < 0.85) ? 0 : 1;
+  }
+  return { z, surfClass };
+}
+
+let renderColorMode = 'class';
+let mappedVoxelCount = 0;
+let wheelCrossedCount = 0;
+const classCellCounts = [0, 0, 0, 0, 0];
+let tofOnlyCellCount = 0;
+
+function worldToGrid(wx, wy) {
+  const gx = Math.floor(wx / CELL_SIZE) + ORIGIN_IDX;
+  const gy = Math.floor(wy / CELL_SIZE) + ORIGIN_IDX;
+  if (gx < 0 || gx >= GRID_DIM || gy < 0 || gy >= GRID_DIM) return -1;
+  return gy * GRID_DIM + gx;
+}
+
+function updateVoxelVisual(idx) {
+  if (idx < 0 || idx >= TOTAL_CELLS) return;
+  const h = cellHeight[idx];
+  if (Number.isNaN(h)) return;
+
+  const gx = idx % GRID_DIM;
+  const gy = Math.floor(idx / GRID_DIM);
+  const wx = (gx - ORIGIN_IDX + 0.5) * CELL_SIZE;
+  const wy = (gy - ORIGIN_IDX + 0.5) * CELL_SIZE;
+
+  const baseZ = -0.05;
+  const colHeight = Math.max(0.05, (h - baseZ) + 0.025);
+  dummyObj.position.set(wx, wy, baseZ + colHeight * 0.5);
+  dummyObj.rotation.set(0, 0, 0);
+  dummyObj.scale.set(1, 1, colHeight / 0.05);
+  dummyObj.updateMatrix();
+  voxelMesh.setMatrixAt(idx, dummyObj.matrix);
+
+  const cls = cellClass[idx];
+  if (renderColorMode === 'class') {
+    if (cls < 5) {
+      tmpColor.copy(CLASSES[cls].threeCol);
+    } else {
+      const hNorm = Math.max(0, Math.min(1, (h + 0.1) / 0.35));
+      tmpColor.setRGB(0.10 + 0.15 * hNorm, 0.22 + 0.38 * hNorm, 0.16 + 0.22 * hNorm);
+    }
+  } else if (renderColorMode === 'elev') {
+    const hNorm = Math.max(0, Math.min(1, (h + 0.10) / 0.35));
+    tmpColor.setHSL(0.38 - 0.32 * hNorm, 0.92, 0.18 + 0.55 * hNorm);
+  } else if (renderColorMode === 'rough') {
+    const rNorm = Math.max(0, Math.min(1, cellRoughness[idx] / 0.45));
+    tmpColor.setRGB(0.15 + 0.85 * rNorm, 0.95 - 0.65 * rNorm, 0.25);
+  } else if (renderColorMode === 'var') {
+    const vNorm = Math.max(0, Math.min(1, cellVariance[idx] / 0.002));
+    tmpColor.setRGB(0.2 + 0.8 * vNorm, 0.9 - 0.5 * vNorm, 0.95 - 0.7 * vNorm);
+  } else {
+    tmpColor.copy(cls < 5 ? CLASSES[cls].threeCol : UNCLASSIFIED_TOF_COLOR);
+  }
+  voxelMesh.setColorAt(idx, tmpColor);
+}
+
+function refreshAllVoxelColors() {
+  for (let i = 0; i < TOTAL_CELLS; i++) {
+    if (cellVisitedTof[i] || cellVisitedWheel[i]) updateVoxelVisual(i);
+  }
+  voxelMesh.instanceMatrix.needsUpdate = true;
+  voxelMesh.instanceColor.needsUpdate = true;
+}
+
+function clearVoxelMap() {
+  cellVisitedTof.fill(0);
+  cellVisitedWheel.fill(0);
+  cellHeight.fill(NaN);
+  cellVariance.fill(1.0);
+  cellRoughness.fill(0.0);
+  cellClass.fill(255);
+  cellConf.fill(0.0);
+  cellLogOdds.fill(0.0);
+
+  mappedVoxelCount = 0;
+  wheelCrossedCount = 0;
+  tofOnlyCellCount = 0;
+  for (let c = 0; c < 5; c++) classCellCounts[c] = 0;
+
+  for (let i = 0; i < TOTAL_CELLS; i++) {
+    dummyObj.scale.set(0, 0, 0);
+    dummyObj.updateMatrix();
+    voxelMesh.setMatrixAt(i, dummyObj.matrix);
+  }
+  voxelMesh.instanceMatrix.needsUpdate = true;
+  trailCount = 0;
+  trailGeom.setDrawRange(0, 0);
+  toast('Cleared all 5cm × 5cm grid cells');
+}
+
+// ============================================================================
+// 4. FULL DUAL-CHIP HARDWARE TELEMETRY STATE
+// ============================================================================
+const state = {
+  mode2Live: true,
+  runState: 1,
+  selectedSurfMenu: 5,
+  autoExplore: true,
+  followCam: true,
+
+  x: 0.0, y: 0.0, z: 0.0,
+  yaw: 0.25, pitch: 0.0, roll: 0.0,
+  zDriftOffset: 0.0,
+  vLeft: 0.0, vRight: 0.0, vLinear: 0.0,
+  targetSpeed: 0.45,
+  pcntLeft: 0, pcntRight: 0,
+  pwmLeftPct: 0, pwmRightPct: 0,
+
+  imuAxHp: 0.0, imuAyHp: 0.0, imuAzHp: 0.0,
+  accelRms: 0.06, imuTempC: 31.4,
+  currentLeft: 0.18, currentRight: 0.18, currentEma: 0.36,
+  battVolts: 7.88,
+  magX: 28.4, magY: -12.1, magZ: 34.0,
+  slipCue1Yaw: 0.02, slipCue2Cur: 0.04, slipCue3Vib: 0.03, slipScore: 0.03,
+  us100Mm: 1850, us100TempC: 26,
+  tofDistsMm: new Uint16Array(64).fill(260),
+  tofStatus: new Uint8Array(64).fill(5),
+
+  npuClass: 0, npuConf: 0.94,
+  npuProbs: [0.90, 0.04, 0.02, 0.02, 0.02],
+  npuInferMs: 0.86,
+  uartRttUs: 2140,
+  cobsRxFrames: 0,
+  cobsDrops: 0,
+  runElapsedSec: 0,
+
+  histAx: new Float32Array(256),
+  histAy: new Float32Array(256),
+  histAz: new Float32Array(256),
+  histSpeed: new Float32Array(256),
+  histCurrent: new Float32Array(256),
+  histPidTarget: new Float32Array(120),
+  histPidActual: new Float32Array(120),
+  kalmanCellIdx: -1,
+  kalmanHistoryH: new Float32Array(80),
+  kalmanHistoryVar: new Float32Array(80)
+};
+
+const TOF_MOUNT_X = 0.09, TOF_MOUNT_Z = 0.13;
+const TOF_TILT_RAD = 35.0 * Math.PI / 180.0;
+const tofRaysBody = [];
+{
+  const fovRad = 45.0 * Math.PI / 180.0, step = fovRad / 8.0;
+  const ct = Math.cos(TOF_TILT_RAD), st = Math.sin(TOF_TILT_RAD);
+  for (let r = 0; r < 8; r++) {
+    const vAng = (3.5 - r) * step;
+    for (let c = 0; c < 8; c++) {
+      const hAng = (3.5 - c) * step;
+      let ux = 1.0, uy = Math.tan(hAng), uz = Math.tan(vAng);
+      const len = Math.hypot(ux, uy, uz);
+      ux /= len; uy /= len; uz /= len;
+      tofRaysBody.push([ct * ux + st * uz, uy, -st * ux + ct * uz]);
+    }
+  }
+}
+
+const keysDown = { w: false, a: false, s: false, d: false };
+let joyActive = false, joyX = 0, joyY = 0, autoAngle = 0;
+
+function stepRoverAndMap(dt) {
+  if (state.runState !== 1) {
+    state.vLeft = 0; state.vRight = 0; state.vLinear = 0;
+    state.pwmLeftPct = 0; state.pwmRightPct = 0;
+    return;
+  }
+
+  state.runElapsedSec += dt;
+
+  let throttle = 0, turn = 0;
+  if (keysDown.w || keysDown.s || keysDown.a || keysDown.d) {
+    state.autoExplore = false;
+    $('#btnAutoExplore').classList.remove('active');
+    if (keysDown.w) throttle += 1;
+    if (keysDown.s) throttle -= 0.75;
+    if (keysDown.a) turn += 1.25;
+    if (keysDown.d) turn -= 1.25;
+  } else if (joyActive) {
+    state.autoExplore = false;
+    $('#btnAutoExplore').classList.remove('active');
+    throttle = joyY;
+    turn = -joyX * 1.4;
+  } else if (state.autoExplore) {
+    $('#btnAutoExplore').classList.add('active');
+    autoAngle += dt * 0.35;
+    throttle = 1.0;
+    turn = 0.68 * Math.sin(autoAngle * 0.9) + 0.32 * Math.cos(autoAngle * 0.37);
+    if (Math.hypot(state.x, state.y) > 4.0) {
+      const angleToCenter = Math.atan2(-state.y, -state.x);
+      let diff = angleToCenter - state.yaw;
+      while (diff > Math.PI) diff -= 2 * Math.PI;
+      while (diff < -Math.PI) diff += 2 * Math.PI;
+      turn = Math.max(-1.6, Math.min(1.6, diff * 2.2));
+    }
+  }
+
+  const targetV = throttle * state.targetSpeed;
+  const targetOmega = turn * 1.35;
+  const trackB = 0.172;
+  const vLSet = targetV - 0.5 * targetOmega * trackB;
+  const vRSet = targetV + 0.5 * targetOmega * trackB;
+
+  state.vLeft  += (vLSet - state.vLeft) * Math.min(1, dt * 14);
+  state.vRight += (vRSet - state.vRight) * Math.min(1, dt * 14);
+  state.vLinear = 0.5 * (state.vLeft + state.vRight);
+  const omega = (state.vRight - state.vLeft) / trackB;
+
+  // Update PCNT cumulative ticks (1320 ticks per 0.065m * pi wheel circumference)
+  const metersPerCount = (Math.PI * 0.065) / 1320.0;
+  state.pcntLeft  += Math.round((state.vLeft * dt) / metersPerCount);
+  state.pcntRight += Math.round((state.vRight * dt) / metersPerCount);
+  state.pwmLeftPct  = Math.min(100, Math.round(Math.abs(state.vLeft / 0.85) * 100));
+  state.pwmRightPct = Math.min(100, Math.round(Math.abs(state.vRight / 0.85) * 100));
+
+  state.yaw += omega * dt;
+  state.x   += state.vLinear * Math.cos(state.yaw) * dt;
+  state.y   += state.vLinear * Math.sin(state.yaw) * dt;
+  state.x = Math.max(-4.75, Math.min(4.75, state.x));
+  state.y = Math.max(-4.75, Math.min(4.75, state.y));
+
+  const envHere = sampleTrueEnvironment(state.x, state.y);
+  const envAhead = sampleTrueEnvironment(state.x + 0.12 * Math.cos(state.yaw), state.y + 0.12 * Math.sin(state.yaw));
+  state.pitch = Math.atan2(envAhead.z - envHere.z, 0.12);
+  state.z = envHere.z;
+
+  const activeSurfId = (state.selectedSurfMenu < 5) ? state.selectedSurfMenu : envHere.surfClass;
+  const surfSpec = CLASSES[activeSurfId];
+
+  const spdFactor = 0.35 + 1.35 * Math.abs(state.vLinear);
+  const nowSec = performance.now() * 0.001;
+  const ax = surfSpec.amp * spdFactor * (0.6 * Math.sin(2 * Math.PI * surfSpec.freq * nowSec) + (Math.random() - 0.5) * 0.7);
+  const ay = surfSpec.amp * spdFactor * (0.5 * Math.cos(2 * Math.PI * surfSpec.freq * 1.2 * nowSec) + (Math.random() - 0.5) * 0.7);
+  const az = surfSpec.amp * spdFactor * (1.0 * Math.sin(2 * Math.PI * surfSpec.freq * 0.9 * nowSec) + (Math.random() - 0.5) * 0.8);
+
+  state.imuAxHp = ax; state.imuAyHp = ay; state.imuAzHp = az;
+  state.accelRms = 0.88 * state.accelRms + 0.12 * Math.hypot(ax, ay, az);
+
+  state.currentLeft  = surfSpec.cur * (0.5 + Math.abs(state.vLeft)) + (Math.random() - 0.5) * 0.03;
+  state.currentRight = surfSpec.cur * (0.5 + Math.abs(state.vRight)) + (Math.random() - 0.5) * 0.03;
+  const totalCur = state.currentLeft + state.currentRight;
+  state.currentEma = 0.15 * totalCur + 0.85 * state.currentEma;
+
+  // 3-Cue Slip Breakdown
+  state.slipCue1Yaw = Math.min(1, (activeSurfId === 2 ? 0.28 : 0.04) + 0.22 * Math.abs(turn));
+  state.slipCue2Cur = Math.min(1, Math.max(0, state.currentEma - 0.22) * 0.85);
+  state.slipCue3Vib = Math.min(1, state.accelRms * 1.6);
+  state.slipScore   = Math.min(0.95, 0.5 * state.slipCue1Yaw + 0.3 * state.slipCue2Cur + 0.2 * state.slipCue3Vib);
+
+  // MMC5983MA Magnetometer Vector
+  state.magX = 32.0 * Math.cos(state.yaw);
+  state.magY = -32.0 * Math.sin(state.yaw);
+  state.magZ = 34.5;
+
+  state.histAx.copyWithin(0, 1); state.histAx[255] = ax;
+  state.histAy.copyWithin(0, 1); state.histAy[255] = ay;
+  state.histAz.copyWithin(0, 1); state.histAz[255] = az;
+  state.histSpeed.copyWithin(0, 1); state.histSpeed[255] = state.vLinear;
+  state.histCurrent.copyWithin(0, 1); state.histCurrent[255] = state.currentEma;
+  state.histPidTarget.copyWithin(0, 1); state.histPidTarget[119] = targetV;
+  state.histPidActual.copyWithin(0, 1); state.histPidActual[119] = state.vLinear;
+
+  for (let c = 0; c < 5; c++) {
+    const targetP = (c === activeSurfId) ? 0.91 : 0.0225;
+    state.npuProbs[c] = 0.35 * targetP + 0.65 * state.npuProbs[c];
+  }
+  let bestC = 0, bestP = 0;
+  for (let c = 0; c < 5; c++) {
+    if (state.npuProbs[c] > bestP) { bestP = state.npuProbs[c]; bestC = c; }
+  }
+  state.npuClass = bestC;
+  state.npuConf  = bestP;
+  state.npuInferMs = 0.82 + Math.random() * 0.12;
+  state.uartRttUs  = Math.round(1950 + state.npuInferMs * 220 + Math.random() * 80);
+  state.cobsRxFrames += 3;
+
+  roverGroup.position.set(state.x, state.y, state.z);
+  roverGroup.rotation.set(state.roll, state.pitch, state.yaw);
+
+  if (state.followCam) {
+    const camOffset = new THREE.Vector3(
+      camera.position.x - controls.target.x,
+      camera.position.y - controls.target.y,
+      camera.position.z - controls.target.z
+    );
+    controls.target.set(state.x, state.y, state.z + 0.05);
+    camera.position.copy(controls.target).add(camOffset);
+  }
+
+  if (Math.abs(state.vLinear) > 0.01) {
+    if (trailCount < MAX_TRAIL) {
+      trailPositions[trailCount * 3]     = state.x;
+      trailPositions[trailCount * 3 + 1] = state.y;
+      trailPositions[trailCount * 3 + 2] = state.z + 0.02;
+      trailCount++;
+    } else {
+      trailPositions.copyWithin(0, 3);
+      trailPositions[(MAX_TRAIL - 1) * 3]     = state.x;
+      trailPositions[(MAX_TRAIL - 1) * 3 + 1] = state.y;
+      trailPositions[(MAX_TRAIL - 1) * 3 + 2] = state.z + 0.02;
+    }
+    trailGeom.attributes.position.needsUpdate = true;
+    trailGeom.setDrawRange(0, trailCount);
+  }
+
+  // 8x8 ToF Ray-Casting & 5cm Voxel Kalman Update
+  const cy = Math.cos(state.yaw), sy = Math.sin(state.yaw);
+  const sensorOriginX = state.x + cy * TOF_MOUNT_X;
+  const sensorOriginY = state.y + sy * TOF_MOUNT_X;
+  const sensorOriginZ = state.z + TOF_MOUNT_Z;
+
+  let instanceDirty = false;
+  const rMeasBase = 0.0004 * (1.0 + 4.0 * state.slipScore);
+
+  for (let i = 0; i < 64; i++) {
+    const [bx, by, bz] = tofRaysBody[i];
+    const rwx = cy * bx - sy * by;
+    const rwy = sy * bx + cy * by;
+    const rwz = bz;
+
+    const approxT = Math.max(0.08, Math.min(1.6, -TOF_MOUNT_Z / Math.min(-0.15, rwz)));
+    const hitX = sensorOriginX + rwx * approxT;
+    const hitY = sensorOriginY + rwy * approxT;
+    const trueGround = sampleTrueEnvironment(hitX, hitY);
+    const measZ = trueGround.z + (Math.random() - 0.5) * 0.006;
+
+    const rangeM = Math.hypot(hitX - sensorOriginX, hitY - sensorOriginY, measZ - sensorOriginZ);
+    state.tofDistsMm[i] = Math.round(rangeM * 1000);
+    state.tofStatus[i]  = (Math.random() > 0.02) ? 5 : 9;
+
+    const vIdx = i * 6;
+    tofRayPositions[vIdx]     = sensorOriginX;
+    tofRayPositions[vIdx + 1] = sensorOriginY;
+    tofRayPositions[vIdx + 2] = sensorOriginZ;
+    tofRayPositions[vIdx + 3] = hitX;
+    tofRayPositions[vIdx + 4] = hitY;
+    tofRayPositions[vIdx + 5] = measZ;
+
+    const cellIdx = worldToGrid(hitX, hitY);
+    if (cellIdx >= 0) {
+      if (!cellVisitedTof[cellIdx] && !cellVisitedWheel[cellIdx]) {
+        mappedVoxelCount++;
+        tofOnlyCellCount++;
+      }
+      cellVisitedTof[cellIdx] = 1;
+
+      if (Number.isNaN(cellHeight[cellIdx])) {
+        cellHeight[cellIdx]   = measZ;
+        cellVariance[cellIdx] = rMeasBase;
+      } else {
+        const sig2 = cellVariance[cellIdx];
+        const K = sig2 / (sig2 + rMeasBase);
+        cellHeight[cellIdx]   = cellHeight[cellIdx] + K * (measZ - cellHeight[cellIdx]);
+        cellVariance[cellIdx] = (1.0 - K) * sig2;
+      }
+      updateVoxelVisual(cellIdx);
+      instanceDirty = true;
+    }
+  }
+  tofRayGeom.attributes.position.needsUpdate = true;
+
+  // Wheel Contact Patch Fusion into 5cm x 5cm Grid
+  const halfTrack = 0.5 * trackB;
+  const latX = -sy * halfTrack, latY = cy * halfTrack;
+  const wheelContacts = [[state.x + latX, state.y + latY], [state.x - latX, state.y - latY]];
+
+  for (const [wx, wy] of wheelContacts) {
+    for (let dx = -0.02; dx <= 0.02; dx += 0.04) {
+      for (let dy = -0.02; dy <= 0.02; dy += 0.04) {
+        const cIdx = worldToGrid(wx + dx, wy + dy);
+        if (cIdx < 0) continue;
+
+        if (!cellVisitedTof[cIdx] && !cellVisitedWheel[cIdx]) {
+          mappedVoxelCount++;
+        } else if (cellVisitedTof[cIdx] && !cellVisitedWheel[cIdx]) {
+          tofOnlyCellCount = Math.max(0, tofOnlyCellCount - 1);
+        }
+
+        if (!cellVisitedWheel[cIdx]) {
+          cellVisitedWheel[cIdx] = 1;
+          wheelCrossedCount++;
+        }
+
+        if (!Number.isNaN(cellHeight[cIdx]) && cellVisitedTof[cIdx]) {
+          state.zDriftOffset += 0.015 * (cellHeight[cIdx] - state.z);
+        } else if (Number.isNaN(cellHeight[cIdx])) {
+          cellHeight[cIdx]   = state.z;
+          cellVariance[cIdx] = 0.001;
+        }
+
+        cellRoughness[cIdx] = (cellRoughness[cIdx] === 0)
+          ? state.accelRms
+          : 0.3 * state.accelRms + 0.7 * cellRoughness[cIdx];
+
+        if (state.npuConf >= 0.55) {
+          const prevClass = cellClass[cIdx];
+          let maxLo = -1e9, winClass = state.npuClass;
+          for (let c = 0; c < 5; c++) {
+            const p = Math.max(0.02, Math.min(0.98, state.npuProbs[c]));
+            const dLo = Math.log(p / (1 - p)) - Math.log(0.20 / 0.80);
+            const lo = Math.max(-10, Math.min(10, cellLogOdds[cIdx * 5 + c] + dLo));
+            cellLogOdds[cIdx * 5 + c] = lo;
+            if (lo > maxLo) { maxLo = lo; winClass = c; }
+          }
+          if (prevClass !== winClass) {
+            if (prevClass < 5) classCellCounts[prevClass] = Math.max(0, classCellCounts[prevClass] - 1);
+            classCellCounts[winClass]++;
+            cellClass[cIdx] = winClass;
+          }
+          cellConf[cIdx] = 1.0 / (1.0 + Math.exp(-maxLo));
+        }
+
+        state.kalmanCellIdx = cIdx;
+        updateVoxelVisual(cIdx);
+        instanceDirty = true;
+      }
+    }
+  }
+
+  if (state.kalmanCellIdx >= 0) {
+    state.kalmanHistoryH.copyWithin(0, 1);
+    state.kalmanHistoryH[79] = cellHeight[state.kalmanCellIdx];
+    state.kalmanHistoryVar.copyWithin(0, 1);
+    state.kalmanHistoryVar[79] = cellVariance[state.kalmanCellIdx];
+  }
+
+  if (instanceDirty && !importedPlyMesh) {
+    voxelMesh.instanceMatrix.needsUpdate = true;
+    voxelMesh.instanceColor.needsUpdate = true;
+  }
+}
+
+// ============================================================================
+// 5. UI EVENT HANDLERS & WEBSOCKET CLIENT
+// ============================================================================
+$$('.ws-tab').forEach(btn => {
+  btn.addEventListener('click', () => {
+    $$('.ws-tab').forEach(b => b.classList.remove('on'));
+    btn.classList.add('on');
+    const target = btn.dataset.ws;
+    $$('.workspace').forEach(w => w.classList.toggle('active', w.id === target));
+  });
+});
+
+$$('#renderModeSeg button').forEach(btn => {
+  btn.addEventListener('click', () => {
+    $$('#renderModeSeg button').forEach(b => b.classList.remove('on'));
+    btn.classList.add('on');
+    renderColorMode = btn.dataset.rmode;
+    cubeMat.wireframe = (renderColorMode === 'wire');
+    refreshAllVoxelColors();
+  });
+});
+
+$('#followCamBtn').addEventListener('click', e => {
+  state.followCam = !state.followCam;
+  e.currentTarget.classList.toggle('on', state.followCam);
+});
+
+$('#clearMapBtn').addEventListener('click', clearVoxelMap);
+
+function setOperatingMode(isMode2) {
+  state.mode2Live = isMode2;
+  $('#btnMode1').classList.toggle('active', !isMode2);
+  $('#btnMode2').classList.toggle('active', isMode2);
+  $('#dockModeLabel').textContent = isMode2 ? 'MODE 2' : 'MODE 1';
+  $('#m-mode-tag').textContent = isMode2 ? 'MODE 2: NPU' : 'MODE 1: UDP';
+  toast(isMode2 ? 'Mode 2: Live Luckfox NPU + 5cm Mapping' : 'Mode 1: Wi-Fi UDP Data Collection');
+}
+$('#btnMode1').addEventListener('click', () => setOperatingMode(false));
+$('#btnMode2').addEventListener('click', () => setOperatingMode(true));
+
+function setRunState(rs) {
+  state.runState = rs;
+  if (rs === 0) state.runElapsedSec = 0;
+  $('#btnStateRun').className   = 'btn-sm' + (rs === 1 ? ' active' : '');
+  $('#btnStatePause').className = 'btn-sm' + (rs === 2 ? ' pause-on' : '');
+  $('#btnStateStop').className  = 'btn-sm' + (rs === 0 ? ' stop-on' : '');
+}
+$('#btnStateRun').addEventListener('click',   () => setRunState(1));
+$('#btnStatePause').addEventListener('click', () => setRunState(2));
+$('#btnStateStop').addEventListener('click',  () => setRunState(0));
+
+$$('#surfChipGrid .surf-chip').forEach(chip => {
+  chip.addEventListener('click', () => {
+    $$('#surfChipGrid .surf-chip').forEach(c => c.classList.remove('active'));
+    chip.classList.add('active');
+    state.selectedSurfMenu = parseInt(chip.dataset.surf, 10);
+    $('#activeSurfBadge').textContent = chip.textContent;
+  });
+});
+
+$('#speedSetpointSlider').addEventListener('input', e => {
+  state.targetSpeed = parseFloat(e.target.value);
+  $('#speedSetpointVal').textContent = state.targetSpeed.toFixed(2) + ' m/s';
+});
+
+$('#btnAutoExplore').addEventListener('click', () => {
+  state.autoExplore = !state.autoExplore;
+  $('#btnAutoExplore').classList.toggle('active', state.autoExplore);
+  if (state.autoExplore && state.runState !== 1) setRunState(1);
+});
+
+window.addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if (k in keysDown) { keysDown[k] = true; $(`.key-cap[data-key="${k}"]`)?.classList.add('pressed'); }
+});
+window.addEventListener('keyup', e => {
+  const k = e.key.toLowerCase();
+  if (k in keysDown) { keysDown[k] = false; $(`.key-cap[data-key="${k}"]`)?.classList.remove('pressed'); }
+});
+$$('.key-cap').forEach(cap => {
+  const k = cap.dataset.key;
+  cap.addEventListener('pointerdown', () => { keysDown[k] = true; cap.classList.add('pressed'); });
+  cap.addEventListener('pointerup',   () => { keysDown[k] = false; cap.classList.remove('pressed'); });
+  cap.addEventListener('pointerleave',() => { keysDown[k] = false; cap.classList.remove('pressed'); });
+});
+
+const joyPad = $('#joy-pad'), joyStick = $('#joy-stick');
+function handleJoyMove(clientX, clientY) {
+  const rect = joyPad.getBoundingClientRect();
+  const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2, maxR = rect.width / 2 - 12;
+  let dx = clientX - cx, dy = clientY - cy;
+  const dist = Math.hypot(dx, dy);
+  if (dist > maxR) { dx = (dx / dist) * maxR; dy = (dy / dist) * maxR; }
+  joyStick.style.transform = `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px))`;
+  joyX = dx / maxR; joyY = -dy / maxR;
+}
+joyPad.addEventListener('pointerdown', e => { joyActive = true; joyPad.setPointerCapture(e.pointerId); handleJoyMove(e.clientX, e.clientY); });
+joyPad.addEventListener('pointermove', e => { if (joyActive) handleJoyMove(e.clientX, e.clientY); });
+const resetJoy = () => { joyActive = false; joyX = 0; joyY = 0; joyStick.style.transform = 'translate(-50%, -50%)'; };
+joyPad.addEventListener('pointerup', resetJoy);
+joyPad.addEventListener('pointercancel', resetJoy);
+
+function exportMappedPly() {
+  const lines = [];
+  let vCount = 0;
+  for (let i = 0; i < TOTAL_CELLS; i++) {
+    if (!cellVisitedTof[i] && !cellVisitedWheel[i]) continue;
+    const gx = i % GRID_DIM, gy = Math.floor(i / GRID_DIM);
+    const wx = (gx - ORIGIN_IDX + 0.5) * CELL_SIZE;
+    const wy = (gy - ORIGIN_IDX + 0.5) * CELL_SIZE;
+    const wz = cellHeight[i];
+    const cls = cellClass[i] < 5 ? cellClass[i] : 0;
+    const [r, g, b] = CLASSES[cls].plyRgb;
+    lines.push(`${wx.toFixed(4)} ${wy.toFixed(4)} ${wz.toFixed(4)} ${r} ${g} ${b}`);
+    vCount++;
+  }
+  if (vCount === 0) { toast('Drive the rover to map 5cm cubes first'); return; }
+  const header = ['ply','format ascii 1.0',`element vertex ${vCount}`,'property float x','property float y','property float z','property uchar red','property uchar green','property uchar blue','end_header'].join('\n');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([header + '\n' + lines.join('\n') + '\n'], { type: 'text/plain' }));
+  a.download = `neuma_5cm_map_${vCount}cubes.ply`;
+  a.click();
+  toast(`Exported ${vCount} mapped 5cm cubes to .ply`);
+}
+$('#exportPlyBtn').addEventListener('click', exportMappedPly);
+$('#expPlyBtn2').addEventListener('click', exportMappedPly);
+
+$('#expCsvBtn').addEventListener('click', () => {
+  const rows = ['grid_x,grid_y,world_x_m,world_y_m,height_m,variance_m2,roughness_g,class_id,confidence'];
+  for (let i = 0; i < TOTAL_CELLS; i++) {
+    if (!cellVisitedTof[i] && !cellVisitedWheel[i]) continue;
+    const gx = i % GRID_DIM, gy = Math.floor(i / GRID_DIM);
+    rows.push(`${gx},${gy},${((gx - ORIGIN_IDX + 0.5)*CELL_SIZE).toFixed(4)},${((gy - ORIGIN_IDX + 0.5)*CELL_SIZE).toFixed(4)},${cellHeight[i].toFixed(4)},${cellVariance[i].toFixed(5)},${cellRoughness[i].toFixed(4)},${cellClass[i]},${cellConf[i].toFixed(3)}`);
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([rows.join('\n')], { type: 'text/csv' }));
+  a.download = 'neuma_5cm_grid.csv';
+  a.click();
+});
+
+// Live WebSocket Connection to telemetry_websocket_bridge.py
+let wsConn = null;
+$('#openConnModalBtn').addEventListener('click', () => $('#conn-modal').classList.add('open'));
+$('#closeConnModalBtn').addEventListener('click', () => $('#conn-modal').classList.remove('open'));
+$('#connectBridgeBtn').addEventListener('click', () => {
+  const url = $('#inpWsUrl').value.trim();
+  $('#conn-modal').classList.remove('open');
+  try {
+    if (wsConn) wsConn.close();
+    wsConn = new WebSocket(url);
+    wsConn.onopen = () => {
+      $('#connText').textContent = 'LIVE WS BRIDGE CONNECTED';
+      toast('Connected to Ubuntu 24.04 WebSocket Bridge');
+    };
+    wsConn.onmessage = ev => {
+      try {
+        const d = JSON.parse(ev.data);
+        if (d.type === 'esp32_pose') {
+          state.x = d.x; state.y = d.y; state.z = d.z;
+          state.yaw = d.yaw; state.pitch = d.pitch; state.roll = d.roll;
+          state.vLinear = d.speed; state.slipScore = d.slip;
+        }
+      } catch (_) {}
+    };
+  } catch (e) {
+    toast('Bridge offline — running real-time hardware twin');
+  }
+});
+
+$('#injectEmiBtn').addEventListener('click', () => {
+  state.cobsDrops++;
+  $('#cobsRecoveryStatus').textContent = 'CRC-16 MISMATCH -> RESYNCED ON NEXT 0x00!';
+  $('#cobsRecoveryStatus').style.color = '#ffb800';
+  setTimeout(() => {
+    $('#cobsRecoveryStatus').textContent = '0x00 Delimiter Sync: LOCKED';
+    $('#cobsRecoveryStatus').style.color = 'var(--dim)';
+  }, 1800);
+});
+
+let loopClosureApplied = false;
+$('#applyLoopClosureBtn').addEventListener('click', () => {
+  loopClosureApplied = !loopClosureApplied;
+  toast(loopClosureApplied ? 'Loop-Closure Correction Applied' : 'Raw Odometry Trajectory');
+});
+
+// ============================================================================
+// 6. ANALYTICS PLOTS FOR VIEWS 2, 3, 4
+// ============================================================================
+function prepCanvas(canvas) {
+  const rect = canvas.getBoundingClientRect();
+  const dpr = Math.min(devicePixelRatio, 2);
+  const w = Math.max(10, Math.floor(rect.width * dpr));
+  const h = Math.max(10, Math.floor(rect.height * dpr));
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, rect.width, rect.height);
+  return { ctx, w: rect.width, h: rect.height };
+}
+
+function drawSensorsView() {
+  {
+    const { ctx, w, h } = prepCanvas($('#plotImuTime'));
+    $('#imuRmsSub').textContent = `RMS: ${state.accelRms.toFixed(3)} g | T=${state.imuTempC.toFixed(1)}°C`;
+    [{ arr: state.histAx, col: '#00ff5a', lbl: 'ax_hp' },
+     { arr: state.histAy, col: '#3cd2dc', lbl: 'ay_hp' },
+     { arr: state.histAz, col: '#ffb800', lbl: 'az_hp' }].forEach((s, idx) => {
+      ctx.strokeStyle = s.col; ctx.lineWidth = 1.3; ctx.beginPath();
+      for (let i = 0; i < 256; i++) {
+        const x = (i / 255) * w, y = h * 0.5 - s.arr[i] * (h * 0.42);
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+      ctx.fillStyle = s.col; ctx.font = '11px "Geist Mono"'; ctx.fillText(s.lbl, 10 + idx * 58, 16);
+    });
+  }
+  {
+    const { ctx, w, h } = prepCanvas($('#plotImuFft'));
+    const surf = CLASSES[state.npuClass];
+    $('#fftPeakSub').textContent = `Peak: ~${surf.freq} Hz`;
+    const bins = 48, barW = (w - 20) / bins;
+    for (let b = 0; b < bins; b++) {
+      const freq = (b / bins) * 500;
+      const mag = Math.min(1, (surf.amp * 1.4) * Math.exp(-Math.pow(freq - surf.freq, 2) / 1400) + Math.random() * 0.05);
+      const bh = mag * (h - 26);
+      ctx.fillStyle = b > 42 ? '#3cd2dc' : '#00ff5a';
+      ctx.fillRect(10 + b * barW, h - 16 - bh, Math.max(2, barW - 2), bh);
+    }
+  }
+  {
+    const { ctx, w, h } = prepCanvas($('#plotTofGrid'));
+    const cw = (w - 16) / 8, ch = (h - 16) / 8;
+    ctx.font = '9.5px "Geist Mono"'; ctx.textAlign = 'center';
+    for (let r = 0; r < 8; r++) {
+      for (let c = 0; c < 8; c++) {
+        const i = r * 8 + c, d = state.tofDistsMm[i], st = state.tofStatus[i];
+        const norm = Math.max(0, Math.min(1, (d - 120) / 600));
+        ctx.fillStyle = st === 5 ? `rgba(0, 255, 90, ${0.18 + 0.55 * (1 - norm)})` : 'rgba(255, 184, 0, 0.25)';
+        ctx.fillRect(8 + c * cw + 1, 8 + r * ch + 1, cw - 2, ch - 2);
+        ctx.fillStyle = '#f5f5f5';
+        ctx.fillText(`${d}`, 8 + c * cw + cw * 0.5, 8 + r * ch + ch * 0.62);
+      }
+    }
+  }
+  {
+    const { ctx, w, h } = prepCanvas($('#plotCurrent'));
+    $('#inaSub').textContent = `EMA: ${state.currentEma.toFixed(2)} A | ${(state.currentEma * state.battVolts).toFixed(2)} W`;
+    ctx.strokeStyle = '#00ff5a'; ctx.lineWidth = 1.6; ctx.beginPath();
+    for (let i = 0; i < 256; i++) {
+      const x = (i / 255) * w, y = h - 14 - (state.histCurrent[i] / 1.6) * (h - 28);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  }
+  {
+    const { ctx, w, h } = prepCanvas($('#plotPid'));
+    $('#pidSub').textContent = `vL=${state.vLeft.toFixed(2)} vR=${state.vRight.toFixed(2)} m/s | PWM=${state.pwmLeftPct}%`;
+    [ { arr: state.histPidTarget, col: '#7d807e' }, { arr: state.histPidActual, col: '#00ff5a' } ].forEach(s => {
+      ctx.strokeStyle = s.col; ctx.lineWidth = 1.5; ctx.beginPath();
+      for (let i = 0; i < 120; i++) {
+        const x = (i / 119) * w, y = h * 0.65 - (s.arr[i] / 0.9) * (h * 0.55);
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    });
+  }
+  {
+    const { ctx, w, h } = prepCanvas($('#plotCompassSlip'));
+    const deg = ((state.yaw * 180 / Math.PI) % 360 + 360) % 360;
+    $('#magSub').textContent = `ψ=${deg.toFixed(1)}° | US100=${(state.us100Mm/10).toFixed(1)}cm (${state.us100TempC}°C)`;
+    const r = Math.min(w * 0.22, h * 0.38), cx = r + 20, cy = h * 0.5;
+    ctx.strokeStyle = 'rgba(255,255,255,0.2)'; ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke();
+    ctx.strokeStyle = '#00ff5a'; ctx.lineWidth = 2; ctx.beginPath();
+    ctx.moveTo(cx, cy); ctx.lineTo(cx + Math.cos(state.yaw) * r, cy - Math.sin(state.yaw) * r); ctx.stroke();
+  }
+}
+
+function drawNpuView() {
+  {
+    const { ctx, w, h } = prepCanvas($('#plotTensorHeatmap'));
+    const chArrays = [state.histAx, state.histAy, state.histAz, state.histSpeed, state.histCurrent];
+    const chNames = ['Ch0: ax_hp', 'Ch1: ay_hp', 'Ch2: az_hp', 'Ch3: speed', 'Ch4: cur_ema'];
+    const rowH = (h - 16) / 5;
+    for (let c = 0; c < 5; c++) {
+      for (let i = 0; i < 64; i++) {
+        const norm = Math.max(0, Math.min(1, (chArrays[c][i * 4] + 0.5) / 1.0));
+        ctx.fillStyle = `rgb(0, ${Math.floor(40 + 215 * norm)}, ${Math.floor(30 + 60 * norm)})`;
+        ctx.fillRect(78 + (i / 64) * (w - 86), 8 + c * rowH, (w - 86) / 64 + 1, rowH - 3);
+      }
+      ctx.fillStyle = '#f5f5f5'; ctx.font = '10.5px "Geist Mono"';
+      ctx.fillText(chNames[c], 8, 8 + c * rowH + rowH * 0.62);
+    }
+  }
+  {
+    const { ctx, w, h } = prepCanvas($('#plotNpuProbs'));
+    $('#npuLatencySub').textContent = `Infer: ${state.npuInferMs.toFixed(2)} ms | RTT: ${state.uartRttUs} µs`;
+    const rowH = (h - 16) / 5;
+    for (let c = 0; c < 5; c++) {
+      const p = state.npuProbs[c], y = 10 + c * rowH;
+      ctx.fillStyle = '#f5f5f5'; ctx.font = '10.5px "Geist Mono"';
+      ctx.fillText(`${c}:${CLASSES[c].name.slice(0, 10)}`, 8, y + 13);
+      ctx.fillStyle = 'rgba(255,255,255,0.08)'; ctx.fillRect(98, y + 2, w - 152, 13);
+      ctx.fillStyle = c === state.npuClass ? '#00ff5a' : '#3b5244';
+      ctx.fillRect(98, y + 2, (w - 152) * p, 13);
+      ctx.fillStyle = '#00ff5a'; ctx.fillText(`${(p * 100).toFixed(1)}%`, w - 48, y + 13);
+    }
+  }
+  {
+    const { ctx, w, h } = prepCanvas($('#plotCpuThreads'));
+    const threads = [
+      { name: 'ESP32 Core1: imu_task (Prio 24)', pct: 0.38, col: '#00ff5a' },
+      { name: 'ESP32 Core1: ctrl_pose (Prio 20)', pct: 0.16, col: '#00ff5a' },
+      { name: 'ESP32 Core1: dsp_task (Prio 18)', pct: 0.11, col: '#00ff5a' },
+      { name: 'Luckfox RT: UartLink (FIFO 85)', pct: 0.14, col: '#3cd2dc' },
+      { name: 'Luckfox RT: RKNPU2 (FIFO 75)', pct: 0.22, col: '#3cd2dc' },
+      { name: 'Luckfox RT: Mapper2.5D (FIFO 60)', pct: 0.19, col: '#3cd2dc' }
+    ];
+    const rowH = (h - 12) / threads.length;
+    ctx.font = '10px "Geist Mono"';
+    threads.forEach((t, i) => {
+      const y = 6 + i * rowH;
+      ctx.fillStyle = '#f5f5f5'; ctx.fillText(t.name, 8, y + 12);
+      ctx.fillStyle = 'rgba(255,255,255,0.08)'; ctx.fillRect(195, y + 3, w - 240, 10);
+      ctx.fillStyle = t.col; ctx.fillRect(195, y + 3, (w - 240) * t.pct, 10);
+      ctx.fillText(`${Math.round(t.pct * 100)}%`, w - 38, y + 12);
+    });
+  }
+  {
+    const seq = Math.floor(performance.now() / 64) & 0xFFFF;
+    const hexLog = $('#cobsHexLog');
+    if (Math.random() < 0.25) {
+      const line = `[COBS 0x04] TYPE=01 SEQ=${seq.toString(16).padStart(4,'0')} TS=${Math.floor(performance.now()*1000)} -> CLASS=${state.npuClass} CONF=${state.npuConf.toFixed(2)} RTT=${state.uartRttUs}us CRC=OK [0x00]`;
+      hexLog.innerHTML = line + '<br/>' + hexLog.innerHTML.slice(0, 900);
+    }
+    $('#uartBwSub').textContent = `26.9 kB/s | RX: ${state.cobsRxFrames} | Drops: ${state.cobsDrops}`;
+  }
+  {
+    const { ctx, w, h } = prepCanvas($('#plotKalmanCell'));
+    ctx.strokeStyle = '#00ff5a'; ctx.lineWidth = 1.6; ctx.beginPath();
+    for (let i = 0; i < 80; i++) {
+      const x = (i / 79) * w, y = h * 0.65 - state.kalmanHistoryH[i] * (h * 1.4);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+    ctx.fillStyle = '#7d807e'; ctx.font = '10.5px "Geist Mono"';
+    ctx.fillText(`Cell #${state.kalmanCellIdx} Kalman h_hat (m)`, 10, 16);
+  }
+}
+
+function drawEvalView() {
+  {
+    const { ctx, w, h } = prepCanvas($('#plotConfMatrix'));
+    const mat = [[96,2,0,1,1],[3,92,2,3,0],[0,2,94,3,1],[1,3,3,93,0],[1,0,2,0,97]];
+    const s = Math.min((w - 40) / 5, (h - 30) / 5);
+    ctx.font = '10px "Geist Mono"'; ctx.textAlign = 'center';
+    for (let r = 0; r < 5; r++) {
+      for (let c = 0; c < 5; c++) {
+        const val = mat[r][c];
+        ctx.fillStyle = r === c ? `rgba(0, 255, 90, ${val / 110})` : `rgba(255, 255, 255, ${val / 100})`;
+        ctx.fillRect(30 + c * s, 10 + r * s, s - 2, s - 2);
+        ctx.fillStyle = r === c ? '#000' : '#f5f5f5';
+        ctx.fillText(`${val}%`, 30 + c * s + s * 0.5, 10 + r * s + s * 0.58);
+      }
+    }
+  }
+  {
+    const { ctx, w, h } = prepCanvas($('#plotAblation'));
+    const bars = [
+      { label: 'RF Baseline', f1: 0.842 },
+      { label: 'SVM Baseline', f1: 0.819 },
+      { label: 'CNN 3-Ch (Vib)', f1: 0.761 },
+      { label: 'CNN 4-Ch (+Spd)', f1: 0.878 },
+      { label: 'CNN 5-Ch (+Cur)', f1: 0.934 }
+    ];
+    const rowH = (h - 16) / bars.length;
+    ctx.font = '10.5px "Geist Mono"';
+    bars.forEach((b, i) => {
+      const y = 10 + i * rowH;
+      ctx.fillStyle = '#f5f5f5'; ctx.fillText(b.label, 8, y + 13);
+      ctx.fillStyle = i === 4 ? '#00ff5a' : '#2c6e46';
+      ctx.fillRect(112, y + 2, (w - 168) * b.f1, 13);
+      ctx.fillStyle = '#00ff5a'; ctx.fillText(b.f1.toFixed(3), w - 48, y + 13);
+    });
+  }
+  {
+    const { ctx, w, h } = prepCanvas($('#plotLoopClosure'));
+    const pad = 24, sz = Math.min(w, h) - pad * 2, ox = (w - sz) * 0.5, oy = (h - sz) * 0.5;
+    ctx.strokeStyle = 'rgba(255,255,255,0.28)'; ctx.strokeRect(ox, oy, sz, sz);
+    ctx.strokeStyle = loopClosureApplied ? '#00ff5a' : '#ffb800'; ctx.lineWidth = 2;
+    const drift = loopClosureApplied ? 0.0 : 18.0;
+    ctx.beginPath();
+    ctx.moveTo(ox, oy + sz);
+    ctx.lineTo(ox + sz, oy + sz - drift * 0.25);
+    ctx.lineTo(ox + sz - drift * 0.5, oy - drift * 0.4);
+    ctx.lineTo(ox - drift * 0.8, oy + drift * 0.6);
+    ctx.lineTo(ox + drift, oy + sz - drift);
+    ctx.stroke();
+  }
+}
+
+// ============================================================================
+// 7. MAIN RENDER & FULL-SYSTEM TELEMETRY REFRESH LOOP
+// ============================================================================
+window.addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+let lastTime = performance.now();
+
+function animate(now) {
+  requestAnimationFrame(animate);
+  const dt = Math.min(0.05, (now - lastTime) * 0.001);
+  lastTime = now;
+
+  stepRoverAndMap(dt);
+  controls.update();
+  renderer.render(scene, camera);
+
+  // Top Dual-Board KPI Ribbon
+  const totalPwr = state.currentEma * state.battVolts;
+  $('#kpi-npu-lat').textContent = `${state.npuInferMs.toFixed(2)} ms (INT8 NHWC)`;
+  $('#kpi-uart-bw').textContent = `26.9 kB/s | RTT ${(state.uartRttUs / 1000).toFixed(2)}ms`;
+  $('#kpi-power').textContent   = `${state.currentEma.toFixed(2)} A | ${totalPwr.toFixed(2)} W`;
+  $('#kpi-voxels').textContent  = `${mappedVoxelCount.toLocaleString()} / 40,000 cubes`;
+
+  // Left Stack: ESP32-S3 Real-Time Core Panel
+  $('#e-dsp-rms').textContent = `${state.accelRms.toFixed(3)} g`;
+  $('#e-pcnt').textContent    = `${state.pcntLeft.toLocaleString()} / ${state.pcntRight.toLocaleString()}`;
+  $('#e-pwm').textContent     = `${state.pwmLeftPct}% / ${state.pwmRightPct}%`;
+  $('#e-ina-l').textContent   = `${state.currentLeft.toFixed(2)} A | ${(state.currentLeft * state.battVolts).toFixed(2)} W`;
+  $('#e-ina-r').textContent   = `${state.currentRight.toFixed(2)} A | ${(state.currentRight * state.battVolts).toFixed(2)} W`;
+  $('#e-mag').textContent     = `${Math.hypot(state.magX, state.magY, state.magZ).toFixed(1)} µT`;
+
+  // Right Stack: Luckfox Pico Pro & Pose/Slip Panel
+  $('#l-npu-pred').textContent    = `${state.npuClass}:${CLASSES[state.npuClass].name.toUpperCase()} (${Math.round(state.npuConf * 100)}%)`;
+  $('#l-npu-ms').textContent      = `${state.npuInferMs.toFixed(2)} ms / win`;
+  $('#l-rtt').textContent         = `${state.uartRttUs.toLocaleString()} µs`;
+  $('#l-cobs').textContent        = `${state.cobsRxFrames.toLocaleString()} / ${state.cobsDrops} Drop`;
+  $('#m-voxels').textContent      = mappedVoxelCount.toLocaleString();
+  $('#m-wheel-cells').textContent = wheelCrossedCount.toLocaleString();
+  $('#m-xyz').textContent         = `${state.x.toFixed(2)}, ${state.y.toFixed(2)}, ${state.z.toFixed(2)} m`;
+  const yawDeg = (((state.yaw * 180 / Math.PI) % 360 + 360) % 360).toFixed(1);
+  $('#m-rpy').textContent         = `${(state.roll*180/Math.PI).toFixed(1)}° / ${(state.pitch*180/Math.PI).toFixed(1)}° / ${yawDeg}°`;
+  $('#m-speed').textContent       = `${state.vLeft.toFixed(2)} / ${state.vRight.toFixed(2)} m/s`;
+  $('#m-zdrift').textContent      = `${state.zDriftOffset >= 0 ? '+' : ''}${state.zDriftOffset.toFixed(4)} m`;
+  $('#m-slip').textContent        = `${state.slipScore.toFixed(2)} (${state.slipScore > 0.35 ? 'HIGH' : 'LOW'})`;
+
+  $('#cue1-val').textContent = state.slipCue1Yaw.toFixed(2);
+  $('#cue1-bar').style.width = `${Math.min(100, state.slipCue1Yaw * 100)}%`;
+  $('#cue2-val').textContent = state.slipCue2Cur.toFixed(2);
+  $('#cue2-bar').style.width = `${Math.min(100, state.slipCue2Cur * 100)}%`;
+  $('#cue3-val').textContent = state.slipCue3Vib.toFixed(2);
+  $('#cue3-bar').style.width = `${Math.min(100, state.slipCue3Vib * 100)}%`;
+
+  for (let c = 0; c < 5; c++) {
+    const el = $(`#leg-cnt-${c}`);
+    if (el) el.textContent = classCellCounts[c].toLocaleString();
+  }
+  $('#leg-cnt-tof').textContent = tofOnlyCellCount.toLocaleString();
+
+  const sec = Math.floor(state.runElapsedSec);
+  $('#dockTimerLabel').textContent = `T+${String(Math.floor(sec/3600)).padStart(2,'0')}:${String(Math.floor((sec%3600)/60)).padStart(2,'0')}:${String(sec%60).padStart(2,'0')}`;
+
+  if ($('#view-sensors').classList.contains('active')) drawSensorsView();
+  if ($('#view-npu').classList.contains('active'))     drawNpuView();
+  if ($('#view-eval').classList.contains('active'))    drawEvalView();
+}
+
+requestAnimationFrame(animate);
+</script>
+</body>
+</html>

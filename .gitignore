@@ -1,0 +1,145 @@
+# ==============================================================================
+# Project NEUMA — Master .gitignore
+# Covers: ESP32-S3 (ESP-IDF), Luckfox Pico Pro (RV1106 / CMake),
+#         Cloned Third-Party SDKs, Python ML Suite, and 2.5D Map Outputs
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 1. Cloned External Git Repositories & SDKs ("Git Imports")
+#    Prevents nested .git repo warnings and multi-GB SDK uploads.
+#    Re-clone these via README setup instructions instead of committing them.
+# ------------------------------------------------------------------------------
+luckfox_picopro/sdks/
+**/sdks/
+**/luckfox-pico/
+**/rknn-toolkit2/
+**/rknn_model_zoo/
+**/esp-idf/
+
+# ESP-IDF Component Manager auto-downloaded packages (rebuilt from idf_component.yml)
+esp32s3/managed_components/
+**/managed_components/
+
+# ------------------------------------------------------------------------------
+# 2. ESP32-S3 (ESP-IDF) Build Artifacts & Generated Configs
+#    KEEP: CMakeLists.txt, partitions.csv, sdkconfig.defaults, dependencies.lock
+# ------------------------------------------------------------------------------
+esp32s3/build/
+esp32s3/sdkconfig
+esp32s3/sdkconfig.old
+esp32s3/sdkconfig.ci
+esp32s3/.clangd
+esp32s3/flash_project_args
+
+# Firmware binaries & debug symbols
+*.bin
+*.elf
+*.map
+*.uf2
+
+# ------------------------------------------------------------------------------
+# 3. Luckfox Pico Pro C++20 Daemon & Cross-Compilation Artifacts
+# ------------------------------------------------------------------------------
+**/build/
+**/cmake-build-*/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+compile_commands.json
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.d
+
+# Compiled ARM daemon binary & staged runtime libs
+neuma_daemon
+**/neuma_luckfox_daemon/build/
+**/lib/librknnmrt.so
+
+# ------------------------------------------------------------------------------
+# 4. Python ML Suite, Virtual Environments & Caches
+# ------------------------------------------------------------------------------
+.venv/
+venv/
+env/
+**/.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+pip-wheel-metadata/
+
+# ------------------------------------------------------------------------------
+# 5. Datasets, Trained Models & 2.5D Terrain Map Outputs
+#    Comment out *.rknn below ONLY if you want to version your final small model.
+# ------------------------------------------------------------------------------
+# Raw telemetry & training datasets (~216 MB+)
+**/dataset_npz/
+**/datasets/
+**/rknn_calib/
+*.npz
+*.npy
+*.parquet
+*.h5
+*.hdf5
+*.pcap
+
+# Exported ML checkpoints & intermediate models
+**/artifacts/
+*.onnx
+*.pt
+*.pth
+*.pkl
+*.joblib
+*.rknn
+*.tflite
+
+# Generated 3D terrain maps, field logs & exports
+**/maps/
+**/neuma_maps/
+**/logs/
+**/output/
+*.ply
+*.pcd
+*.log
+
+# Ignore generated map CSV dumps, but NEVER ignore ESP-IDF partition tables
+*.csv
+!partitions.csv
+!**/partitions.csv
+
+# ------------------------------------------------------------------------------
+# 6. Web Dashboard / Three.js Viewer (if using npm/Node)
+# ------------------------------------------------------------------------------
+node_modules/
+**/node_modules/
+dist/
+.vite/
+
+# ------------------------------------------------------------------------------
+# 7. IDE, Editor & OS Local Files (Machine-Specific Paths)
+# ------------------------------------------------------------------------------
+.vscode/
+**/.vscode/
+.idea/
+.cache/
+.ccls-cache/
+.clangd
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+*.tmp
+*.bak
+
+# Secrets / local Wi-Fi credentials / environment overrides
+.env
+.env.local

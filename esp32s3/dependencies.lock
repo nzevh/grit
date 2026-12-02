@@ -1,0 +1,32 @@
+dependencies:
+  espp/cobs:
+    component_hash: 30f65c69384f5651a6554633d7247634b17269bae523c577e691e61ae6fe218a
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.4.2
+  espressif/esp-dsp:
+    component_hash: ed9ac175b14e0414399a2b33c525579414b5bad19a2a67b12ea212def96f9a98
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=4.2'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.8.2
+  idf:
+    source:
+      type: idf
+    version: 6.1.0
+direct_dependencies:
+- espp/cobs
+- espressif/esp-dsp
+- idf
+manifest_hash: 499991318aae3c298c6f2b87af52d8a77c9078d096c51aafd04729d64f38bc77
+target: esp32s3
+version: 3.0.0
