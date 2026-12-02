@@ -1,8 +1,12 @@
-# Project NEUMA
+# Grit
+
+**Camera-free terrain mapping by feel.** *(formerly Project NEUMA)*
 
 ### Proprioceptive Terrain Classification and Visionless Mapping via Asymmetric Edge Computing Architectures Using a Rover
 
-**Project NEUMA** is a low-cost, 100% camera-free mobile robotics platform that builds a **2.5D probabilistic elevation and semantic terrain map** at **5 cm x 5 cm** resolution over a **20 m x 20 m** arena (radius > 10 m), using under **$30** of compute hardware.
+**Grit** is a low-cost, 100% camera-free mobile robotics platform that builds a **2.5D probabilistic elevation and semantic terrain map** at **5 cm x 5 cm** resolution over a **20 m x 20 m** arena (radius > 10 m), using under **$30** of compute hardware.
+
+> **Naming note.** Grit was originally called Project NEUMA. Internal identifiers keep the original prefix so they match the code and the flashed firmware: `neuma_daemon`, `neuma_laptop_suite`, `neuma_luckfox_daemon`, the `NEUMA_ROVER_AP` SSID, the `NEUMA_MAPS` volume label, `neuma_map_*.ply` exports, and `/root/neuma` on the Luckfox.
 
 It never looks at the world with light. It *feels* the terrain through the wheels (2 kHz IMU vibration, wheel speed, motor current) and *pings* the geometry ahead with active ranging (8x8 infrared Time-of-Flight array, ultrasonic backup).
 
@@ -10,7 +14,7 @@ It never looks at the world with light. It *feels* the terrain through the wheel
 
 ## Table of Contents
 
-1. [Why NEUMA Exists](#1-why-neuma-exists)
+1. [Why Grit Exists](#1-why-grit-exists)
 2. [At a Glance](#2-at-a-glance)
 3. [Key Capabilities and Innovations](#3-key-capabilities-and-innovations)
 4. [System Architecture](#4-system-architecture)
@@ -36,11 +40,11 @@ It never looks at the world with light. It *feels* the terrain through the wheel
 
 ---
 
-## 1. Why NEUMA Exists
+## 1. Why Grit Exists
 
 Most outdoor and indoor mapping robots depend on RGB cameras or scanning LiDAR. Both fail in the same conditions where a robot most needs to know where it is:
 
-| Failure condition               | Camera          | Scanning LiDAR      | NEUMA                                  |
+| Failure condition               | Camera          | Scanning LiDAR      | Grit                                  |
 |---------------------------------|-----------------|---------------------|----------------------------------------|
 | Zero-lux darkness               | Blind           | Works               | Works (no light needed)                |
 | Dust / fog / smoke              | Degraded        | Degraded            | Short-range IR + ultrasonic backup     |
@@ -49,7 +53,7 @@ Most outdoor and indoor mapping robots depend on RGB cameras or scanning LiDAR. 
 | Wet gravel vs. dry asphalt      | Visual guess    | Cannot know         | Learned from wheel vibration + current |
 | Cost of compute + sensing       | High            | High                | Under $30 compute                      |
 
-The key insight is that **terrain traversability is a tactile property**, not a visual one. A rover can only truly know that gravel is gravel by driving on it. NEUMA therefore fuses two complementary information sources into a single, co-registered map:
+The key insight is that **terrain traversability is a tactile property**, not a visual one. A rover can only truly know that gravel is gravel by driving on it. Grit therefore fuses two complementary information sources into a single, co-registered map:
 
 ```
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
@@ -96,7 +100,7 @@ The key insight is that **terrain traversability is a tactile property**, not a 
 
 - **Co-Registered 2.5D Elevation + Tactile Semantics.** Forward-looking 8x8 `VL53L8CX` ToF ray casting (1D Kalman height fusion) is combined with wheel-track Bayesian log-odds terrain classification (`tile`, `asphalt`, `gravel/sand`, `grass`, `lifted`) into a single `.ply` / `.csv` world grid.
 - **Asymmetric Dual-Chip Partitioning.** Hard real-time 2 kHz acquisition, `esp-dsp` SIMD filtering, and 200 Hz PID control live on the **ESP32-S3**. Zero-copy INT8 neural inference (~1 ms/window) and 160,000-cell spatial mapping live on the **Luckfox Pico Pro (RV1106)**. Neither chip does the other's job.
-- **Speed- and Current-Conditioned CNN.** Vibration amplitude scales with speed, so a naive classifier confuses "fast on tile" with "slow on gravel". NEUMA feeds wheel speed and smoothed motor current as extra input channels, so the network can learn the *conditional* signature: `(ax_hp, ay_hp, az_hp, wheel speed, smoothed motor current)`.
+- **Speed- and Current-Conditioned CNN.** Vibration amplitude scales with speed, so a naive classifier confuses "fast on tile" with "slow on gravel". Grit feeds wheel speed and smoothed motor current as extra input channels, so the network can learn the *conditional* signature: `(ax_hp, ay_hp, az_hp, wheel speed, smoothed motor current)`.
 - **Vibration-Immune Storage Split.** The OS, `neuma_daemon`, `librknnmrt.so`, and `.rknn` model run from soldered **256 MB SPI NAND**, which cannot suffer microSD contact bounce on gravel or steps. Map exports go to a replaceable **FAT32 microSD**, with automatic fallback to SPI NAND.
 - **Zero-Leakage Experimental Rigor.** 1-second endpoint trimming, run-ID grouped cross-validation, held-out unseen physical locations, and a lifted-wheel motor-noise baseline.
 
@@ -108,7 +112,7 @@ The key insight is that **terrain traversability is a tactile property**, not a 
 
 ```
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
-│                          PROJECT NEUMA  -  PHYSICAL SYSTEM VIEW                        │
+│                             GRIT  -  PHYSICAL SYSTEM VIEW                              │
 ├────────────────────────────────────────────────────────────────────────────────────────┤
 │                                                                                        │
 │  SENSE (no cameras)             COMPUTE                          PERSIST / OUTPUT      │
@@ -204,7 +208,7 @@ The split follows one rule: **anything with a hard deadline stays on the microco
 
 ## 5. Hardware Overview
 
-| Subsystem             | Part                         | Role in NEUMA                                                          |
+| Subsystem             | Part                         | Role in Grit                                                          |
 |-----------------------|------------------------------|------------------------------------------------------------------------|
 | Real-time MCU         | ESP32-S3 (N16R8)             | 2 kHz acquisition, DSP, PID, pose, comms (16 MB flash / 8 MB PSRAM)    |
 | Linux + NPU SoC       | Luckfox Pico Pro (RV1106)    | INT8 CNN inference, 2.5D mapping, map export                           |
@@ -224,7 +228,7 @@ The split follows one rule: **anything with a hard deadline stays on the microco
 
 ## 6. Operating Modes
 
-NEUMA is one firmware image with two personalities, selected by a hardware switch on `GPIO 3`.
+Grit is one firmware image with two personalities, selected by a hardware switch on `GPIO 3`.
 
 ```
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
@@ -504,7 +508,7 @@ Motor current adds a second, independent cue: soft ground (sand, grass) draws mo
 |---------------|----------------------------------------------------|-------------------------------------------------|
 | `tile`        | Hard, smooth, indoor-type surface                  | Traversable, low vibration                      |
 | `asphalt`     | Hard, textured outdoor surface                     | Traversable                                     |
-| `gravel/sand` | Loose, deformable, high-vibration or high-drag     | Trap risk; the reason NEUMA exists              |
+| `gravel/sand` | Loose, deformable, high-vibration or high-drag     | Trap risk; the reason Grit exists              |
 | `grass`       | Soft, compliant vegetation                         | Traversable with higher current draw            |
 | `lifted`      | Wheels off the ground                              | Not terrain; flags wheel-slip / pick-up events and supplies the motor-noise baseline |
 
@@ -682,7 +686,7 @@ Motor current adds a second, independent cue: soft ground (sand, grass) draws mo
 
 ## 12. Storage Architecture
 
-Rovers on gravel and steps shake. A microSD card's spring contacts can momentarily open under vibration, which can corrupt a running filesystem, so NEUMA keeps anything the system *needs* off the card.
+Rovers on gravel and steps shake. A microSD card's spring contacts can momentarily open under vibration, which can corrupt a running filesystem, so Grit keeps anything the system *needs* off the card.
 
 ```
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
@@ -781,7 +785,7 @@ Rates are specified by the design; the derived columns are simple arithmetic fro
 ## 14. Repository Structure
 
 ```text
-project_NEUMA/
+grit/
 ├── .gitignore                        # Excludes build artifacts, .venv, datasets, and cloned SDKs
 ├── README.md                         # Project documentation & setup guide
 │
@@ -848,8 +852,8 @@ sudo apt update && sudo apt install -y \
 Third-party SDKs are multi-gigabyte repositories excluded by `.gitignore`. Clone them into `luckfox_picopro/sdks/`:
 
 ```bash
-mkdir -p ~/project_NEUMA/luckfox_picopro/sdks
-cd ~/project_NEUMA/luckfox_picopro/sdks
+mkdir -p ~/grit/luckfox_picopro/sdks
+cd ~/grit/luckfox_picopro/sdks
 
 # 1. Official Luckfox Pico SDK + ARM uClibc Cross-Compiler Toolchain
 git clone https://github.com/LuckfoxTECH/luckfox-pico.git
@@ -870,7 +874,7 @@ git clone https://github.com/airockchip/rknn_model_zoo.git --depth 1
 ### 15.4 Register the Luckfox Cross-Compiler in `~/.bashrc`
 
 ```bash
-echo 'export LUCKFOX_TOOLCHAIN="$HOME/project_NEUMA/luckfox_picopro/sdks/luckfox-pico/tools/linux/toolchain/arm-rockchip830-linux-uclibcgnueabihf/bin"' >> ~/.bashrc
+echo 'export LUCKFOX_TOOLCHAIN="$HOME/grit/luckfox_picopro/sdks/luckfox-pico/tools/linux/toolchain/arm-rockchip830-linux-uclibcgnueabihf/bin"' >> ~/.bashrc
 echo 'export PATH="$LUCKFOX_TOOLCHAIN:$PATH"' >> ~/.bashrc
 source ~/.bashrc
 
@@ -881,7 +885,7 @@ arm-rockchip830-linux-uclibcgnueabihf-g++ --version
 ### 15.5 Set Up the Python Virtual Environment (PEP 668 Compliant)
 
 ```bash
-cd ~/project_NEUMA/luckfox_picopro/neuma_laptop_suite
+cd ~/grit/luckfox_picopro/neuma_laptop_suite
 python3 -m venv .venv
 source .venv/bin/activate
 
@@ -893,7 +897,7 @@ Install the **RKNN-Toolkit2 wheel** matching your active Python version (e.g., `
 
 ```bash
 PY_VER=$(python3 -c "import sys; print(f'cp{sys.version_info.major}{sys.version_info.minor}')")
-pip install ~/project_NEUMA/luckfox_picopro/sdks/rknn-toolkit2/rknn-toolkit2/packages/x86_64/rknn_toolkit2-*-${PY_VER}-${PY_VER}-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+pip install ~/grit/luckfox_picopro/sdks/rknn-toolkit2/rknn-toolkit2/packages/x86_64/rknn_toolkit2-*-${PY_VER}-${PY_VER}-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
 ```
 
 ---
@@ -903,7 +907,7 @@ pip install ~/project_NEUMA/luckfox_picopro/sdks/rknn-toolkit2/rknn-toolkit2/pac
 Requires **ESP-IDF v6.1** installed and sourced (`get_idf` or `source ~/esp/esp-idf/export.sh`).
 
 ```bash
-cd ~/project_NEUMA/esp32s3
+cd ~/grit/esp32s3
 
 # Set target chip (ESP32-S3 N16R8)
 idf.py set-target esp32s3
@@ -952,7 +956,7 @@ idf.py -p /dev/ttyACM0 flash monitor
 ## 17. ML Training and RV1106 INT8 Quantization Pipeline
 
 ```bash
-cd ~/project_NEUMA/luckfox_picopro/neuma_laptop_suite
+cd ~/grit/luckfox_picopro/neuma_laptop_suite
 source .venv/bin/activate
 
 # 1. Collect Mode 1 live UDP telemetry (or pass --generate-synthetic for pipeline verification)
@@ -962,7 +966,7 @@ python3 udp_logger_and_npz_converter.py --out-dir ./dataset_npz
 python3 train_baselines_and_cnn.py --data-dir ./dataset_npz --out-dir ./artifacts
 
 # 3. Sync the generated INT8 quantization constants to the ESP32-S3 firmware
-cp ./artifacts/model_calib_constants.hpp ~/project_NEUMA/esp32s3/components/robot_common/include/
+cp ./artifacts/model_calib_constants.hpp ~/grit/esp32s3/components/robot_common/include/
 
 # 4. Convert ONNX -> RV1106 INT8 .rknn model
 python3 convert_to_rknn_rv1106.py \
@@ -1026,7 +1030,7 @@ The RF and SVM baselines exist for honesty: if the CNN does not clearly beat cla
 ### 18.1 Cross-Compile `neuma_daemon`
 
 ```bash
-cd ~/project_NEUMA/luckfox_picopro/neuma_luckfox_daemon
+cd ~/grit/luckfox_picopro/neuma_luckfox_daemon
 rm -rf build && mkdir build && cd build
 
 cmake ..
@@ -1044,9 +1048,9 @@ Connect the Luckfox Pico Pro via USB-C (default RNDIS IP: `172.32.0.93`):
 ```bash
 ssh root@172.32.0.93 "mkdir -p /root/neuma/lib /root/neuma/maps"
 
-scp ~/project_NEUMA/luckfox_picopro/neuma_luckfox_daemon/build/neuma_daemon root@172.32.0.93:/root/neuma/
-scp ~/project_NEUMA/luckfox_picopro/neuma_luckfox_daemon/build/lib/librknnmrt.so root@172.32.0.93:/root/neuma/lib/
-scp ~/project_NEUMA/luckfox_picopro/neuma_laptop_suite/artifacts/terrain_cnn_rv1106.rknn root@172.32.0.93:/root/neuma/
+scp ~/grit/luckfox_picopro/neuma_luckfox_daemon/build/neuma_daemon root@172.32.0.93:/root/neuma/
+scp ~/grit/luckfox_picopro/neuma_luckfox_daemon/build/lib/librknnmrt.so root@172.32.0.93:/root/neuma/lib/
+scp ~/grit/luckfox_picopro/neuma_laptop_suite/artifacts/terrain_cnn_rv1106.rknn root@172.32.0.93:/root/neuma/
 ```
 
 ```
@@ -1107,7 +1111,7 @@ scp root@172.32.0.93:/mnt/sdcard/neuma_maps/neuma_map_*.ply .
 
 ## 20. Experimental Rigor and Validation Protocol
 
-Terrain classifiers on time-series data are easy to make look good and hard to make honest. Adjacent windows from one drive are nearly identical, so a random train/test split quietly lets the model memorize runs instead of learning terrain. NEUMA closes each leak explicitly.
+Terrain classifiers on time-series data are easy to make look good and hard to make honest. Adjacent windows from one drive are nearly identical, so a random train/test split quietly lets the model memorize runs instead of learning terrain. Grit closes each leak explicitly.
 
 ```
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
@@ -1199,4 +1203,4 @@ Terrain classifiers on time-series data are easy to make look good and hard to m
 
 ## 23. License and Academic Context
 
-Developed as a Final Year Mechatronics Engineering Project (**Project NEUMA**). Open-source third-party SDKs (`esp-idf`, `luckfox-pico`, `rknn-toolkit2`, `rknn_model_zoo`) remain under their respective upstream licenses.
+Developed as a Final Year Mechatronics Engineering Project (**Grit**). Open-source third-party SDKs (`esp-idf`, `luckfox-pico`, `rknn-toolkit2`, `rknn_model_zoo`) remain under their respective upstream licenses.
