@@ -6,13 +6,12 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
-#include "freertos/semphr.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "nvs_flash.h"
-#include "driver/i2c_master.h"
 #include "driver/spi_master.h"
+#include "driver/i2c_master.h"
 
 extern "C" {
 #include "vl53l8cx_platform.h"
@@ -26,7 +25,7 @@ extern "C" {
 #include "us100_uart.hpp"
 #include "ina226.hpp"
 #include "mmc5983ma.hpp"
-#include "tb6612_motor.hpp"
+#include "zkbm1_motor.hpp"
 #include "dsp_processor.hpp"
 #include "pose_estimator.hpp"
 #include "luckfox_link.hpp"
@@ -46,24 +45,22 @@ static inline constexpr const char* kSurfaceNames[6] = {
 static ImuRingBuffer<2048> g_imu_ring;
 static Icm42688Spi         g_imu;
 static Us100Uart           g_us100;
-static Ina226              g_ina_left;
-static Ina226              g_ina_right;
+static Ina226              g_ina[4]; // [0]=FL/L (0x40), [1]=FR/R (0x41), [2]=RL (0x44), [3]=RR (0x45)
 static Mmc5983ma           g_mag;
-static Tb6612AndEncoders   g_motors;
+static ZkBm1Drive          g_drive;
 static DspProcessor        g_dsp;
 static PoseEstimator       g_pose_est;
 static LuckfoxLink         g_link;
 static WifiUdpTelemetry    g_udp;
 static CalibrationData     g_calib{};
 
-static i2c_master_bus_handle_t g_i2c_bus        = nullptr;
-static SemaphoreHandle_t       g_i2c_mutex      = nullptr;
-static QueueHandle_t           g_window_queue   = nullptr;
-static QueueHandle_t           g_imu_raw_queue  = nullptr;
-static QueueHandle_t           g_pose_queue     = nullptr;
-static QueueHandle_t           g_tof_queue      = nullptr;
+static i2c_master_bus_handle_t g_i2c_sensors_bus = nullptr;
+static QueueHandle_t           g_window_queue    = nullptr;
+static QueueHandle_t           g_imu_raw_queue   = nullptr;
+static QueueHandle_t           g_pose_queue      = nullptr;
+static QueueHandle_t           g_tof_queue       = nullptr;
 
-// Static buffers for dsp_task & comms_and_telemetry_task (prevents stack overflows)
+// Static SRAM buffers (prevents stack overflows in dsp_task & comms_and_telemetry_task)
 static ImuSample          s_dsp_hop[128];
 static WindowPayload      s_dsp_win_pkt;
 static ImuRawBatchPayload s_dsp_raw_batch;
@@ -73,7 +70,11 @@ static PosePayload        s_comms_pose;
 static TofPayload         s_comms_tof;
 static SysDiagPayload     s_comms_diag;
 
-// Atomic Cross-Core State & Sensor Timestamps
+// Cross-core shared drive telemetry protected by spinlock
+static portMUX_TYPE   g_drive_telem_mux = portMUX_INITIALIZER_UNLOCKED;
+static DriveTelemetry g_latest_drive_telem{};
+
+// Atomic Cross-Core State & Sensor Diagnostics
 static std::atomic<bool>     g_mode_live_mapping{false};
 static std::atomic<uint8_t>  g_run_state{static_cast<uint8_t>(RunState::RUNNING)};
 static std::atomic<bool>     g_hw_estop_latched{false};
@@ -85,8 +86,8 @@ static std::atomic<bool>     g_has_received_laptop_cmd{false};
 static std::atomic<float>    g_latest_v_left{0.0f};
 static std::atomic<float>    g_latest_v_right{0.0f};
 static std::atomic<float>    g_latest_speed_m_s{0.0f};
-static std::atomic<float>    g_latest_ina_left_a{0.0f};
-static std::atomic<float>    g_latest_ina_right_a{0.0f};
+static std::atomic<float>    g_latest_ina_amps[4]{};
+static std::atomic<uint8_t>  g_ina_online_mask{0};
 static std::atomic<float>    g_latest_current_ema_a{0.0f};
 static std::atomic<float>    g_latest_battery_v{0.0f};
 static std::atomic<float>    g_latest_accel_rms{0.0f};
@@ -104,7 +105,7 @@ static std::atomic<uint64_t> g_latest_us100_ts_us{0};
 static std::atomic<uint32_t> g_latest_rtt_us{0};
 static std::atomic<uint32_t> g_i2c_error_count{0};
 
-// Anti-aliased IMU accumulator for 100 Hz Pose Estimator (averages all 20 samples per 10 ms step)
+// Anti-aliased 2 kHz IMU accumulator for 100 Hz Pose Estimator
 static portMUX_TYPE g_imu_accum_mux = portMUX_INITIALIZER_UNLOCKED;
 static float    g_accum_ax = 0.0f, g_accum_ay = 0.0f, g_accum_az = 0.0f;
 static float    g_accum_gx = 0.0f, g_accum_gy = 0.0f, g_accum_gz = 0.0f;
@@ -112,25 +113,22 @@ static uint32_t g_accum_count = 0;
 static float    g_last_avg_ax = 0.0f, g_last_avg_ay = 0.0f, g_last_avg_az = 1.0f;
 static float    g_last_avg_gx = 0.0f, g_last_avg_gy = 0.0f, g_last_avg_gz = 0.0f;
 
-// Boot sensor status flags
+// Boot self-test flags
 static bool g_boot_imu_ok   = false;
-static bool g_boot_ina_l_ok = false;
-static bool g_boot_ina_r_ok = false;
-static bool g_boot_mag_ok   = false;
 static bool g_boot_tof_ok   = false;
+static bool g_boot_mag_ok   = false;
 static bool g_boot_us100_ok = false;
 
-static int64_t g_mode_btn_last_edge_us  = 0;
-static int     g_mode_btn_last_level    = 1;
-static int64_t g_estop_btn_last_edge_us = 0;
-static int     g_estop_btn_last_level   = 1;
+static int64_t  g_mode_btn_last_edge_us  = 0;
+static int      g_mode_btn_last_level    = 1;
+static int64_t  g_estop_btn_last_edge_us = 0;
+static int      g_estop_btn_last_level   = 1;
 static uint32_t g_led_tick = 0;
 
 static void button_and_led_timer_cb(void* arg) {
     const int64_t now_us = esp_timer_get_time();
     g_led_tick++;
 
-    // 1. GPIO 3: Mode Switch (supports either latching toggle switch or momentary button)
     int mode_pin = gpio_get_level(cfg::kPinModeSwitch);
     if (cfg::kModePinIsLatchingSwitch) {
         g_mode_live_mapping.store(mode_pin == 0, std::memory_order_relaxed);
@@ -143,7 +141,6 @@ static void button_and_led_timer_cb(void* arg) {
         }
     }
 
-    // 2. GPIO 0: Hardware E-Stop Latch Button (cannot be cleared by normal laptop heartbeats)
     int estop_pin = gpio_get_level(cfg::kPinEstopButton);
     if (estop_pin != g_estop_btn_last_level && (now_us - g_estop_btn_last_edge_us) > 50000) {
         g_estop_btn_last_level   = estop_pin;
@@ -157,11 +154,13 @@ static void button_and_led_timer_cb(void* arg) {
         }
     }
 
-    // 3. Status LED indicator: Solid ON in Mode 2, 2 Hz blink in Mode 1, fast 10 Hz flash on E-Stop
-    bool live_mode = g_mode_live_mapping.load(std::memory_order_relaxed);
-    bool estop     = g_hw_estop_latched.load(std::memory_order_relaxed) || g_low_batt_latched.load(std::memory_order_relaxed);
-    int led_state  = estop ? ((g_led_tick / 10) & 1) : (live_mode ? 1 : ((g_led_tick / 50) & 1));
-    gpio_set_level(cfg::kPinStatusLed, led_state);
+    if constexpr (cfg::kPinStatusLed != GPIO_NUM_NC) {
+        bool live_mode = g_mode_live_mapping.load(std::memory_order_relaxed);
+        bool estop     = g_hw_estop_latched.load(std::memory_order_relaxed) ||
+                         g_low_batt_latched.load(std::memory_order_relaxed);
+        int led_state  = estop ? ((g_led_tick / 10) & 1) : (live_mode ? 1 : ((g_led_tick / 50) & 1));
+        gpio_set_level(cfg::kPinStatusLed, led_state);
+    }
 }
 
 // -------------------- CORE 1: 2 kHz IMU FIFO Task (Priority 24) --------------------
@@ -213,7 +212,6 @@ static void dsp_task(void* arg) {
             const float gz_corr = s.gz_rad_s - g_calib.gyro_bias_rad_s[2];
             g_latest_imu_temp_c.store(s.temp_c, std::memory_order_relaxed);
 
-            // 1. Accumulate all 2 kHz samples for anti-aliased 100 Hz pose integration
             portENTER_CRITICAL(&g_imu_accum_mux);
             g_accum_ax += s.ax_g;
             g_accum_ay += s.ay_g;
@@ -224,7 +222,6 @@ static void dsp_task(void* arg) {
             g_accum_count++;
             portEXIT_CRITICAL(&g_imu_accum_mux);
 
-            // 2. Pack raw 2 kHz int16 batch (32 samples = 16 ms) for Mode 1 Phase 2 dataset logging
             if (raw_idx == 0) {
                 s_dsp_raw_batch.first_timestamp_us = s.timestamp_us;
                 s_dsp_raw_batch.sample_dt_us       = 500;
@@ -255,7 +252,6 @@ static void dsp_task(void* arg) {
                 }
             }
 
-            // 3. Process 128-sample hop through ESP-DSP 5 Hz Butterworth HPF
             s_dsp_hop[hop_idx++] = s;
             if (hop_idx == 128) {
                 hop_idx = 0;
@@ -277,12 +273,12 @@ static void dsp_task(void* arg) {
     }
 }
 
-// -------------------- CORE 1: 200 Hz Control & 100 Hz Pose Task (Priority 20) --------------------
+// -------------------- CORE 1: 200 Hz ZK-BM1 Control & 100 Hz Pose Task (Priority 20) --------------------
 static void control_and_pose_task(void* arg) {
-    TickType_t last_wake = xTaskGetTickCount();
+    TickType_t last_wake  = xTaskGetTickCount();
     uint64_t prev_ctrl_us = static_cast<uint64_t>(esp_timer_get_time());
     uint64_t prev_pose_us = prev_ctrl_us;
-    uint32_t tick_count = 0;
+    uint32_t tick_count   = 0;
 
     while (true) {
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(5)); // 200 Hz
@@ -291,7 +287,6 @@ static void control_and_pose_task(void* arg) {
         prev_ctrl_us = now_us;
         tick_count++;
 
-        // Command Watchdog Timeout (300 ms) & Run/E-Stop Gate (applies in both Mode 1 & Mode 2)
         const bool estop = g_hw_estop_latched.load(std::memory_order_relaxed) ||
                            g_low_batt_latched.load(std::memory_order_relaxed);
         const bool is_running = (g_run_state.load(std::memory_order_relaxed) == static_cast<uint8_t>(RunState::RUNNING));
@@ -299,17 +294,21 @@ static void control_and_pose_task(void* arg) {
                                    ((now_us - g_last_cmd_rx_us.load(std::memory_order_relaxed)) > cfg::kCmdWatchdogTimeoutUs);
 
         if (cmd_timed_out) {
-            g_motors.setWheelSpeedTargets(0.0f, 0.0f);
+            g_drive.setSideSpeedTargets(0.0f, 0.0f);
         }
 
         const bool motors_enabled = (!estop && is_running);
-        float v_l = 0.0f, v_r = 0.0f;
-        g_motors.updatePid(dt_ctrl_s, motors_enabled, v_l, v_r);
-        g_latest_v_left.store(v_l, std::memory_order_relaxed);
-        g_latest_v_right.store(v_r, std::memory_order_relaxed);
-        g_latest_speed_m_s.store(0.5f * (v_l + v_r), std::memory_order_relaxed);
+        DriveTelemetry telem{};
+        g_drive.updatePid(dt_ctrl_s, motors_enabled, telem);
 
-        // Update Pose at 100 Hz using boxcar-averaged IMU samples over the 10 ms window
+        portENTER_CRITICAL(&g_drive_telem_mux);
+        g_latest_drive_telem = telem;
+        portEXIT_CRITICAL(&g_drive_telem_mux);
+
+        g_latest_v_left.store(telem.v_left_mean_m_s, std::memory_order_relaxed);
+        g_latest_v_right.store(telem.v_right_mean_m_s, std::memory_order_relaxed);
+        g_latest_speed_m_s.store(telem.v_linear_m_s, std::memory_order_relaxed);
+
         if (tick_count % 2 == 0) {
             const float dt_pose_s = std::clamp((now_us - prev_pose_us) * 1e-6f, 0.002f, 0.050f);
             prev_pose_us = now_us;
@@ -331,12 +330,13 @@ static void control_and_pose_task(void* arg) {
 
             PosePayload pose{};
             SlipCues cues{};
-            g_pose_est.update(now_us, dt_pose_s, v_l, v_r,
+            g_pose_est.update(now_us, dt_pose_s,
+                              telem.v_left_mean_m_s, telem.v_right_mean_m_s,
                               g_last_avg_ax, g_last_avg_ay, g_last_avg_az,
                               g_last_avg_gx, g_last_avg_gy, g_last_avg_gz,
                               g_latest_current_ema_a.load(std::memory_order_relaxed),
                               g_latest_accel_rms.load(std::memory_order_relaxed),
-                              pose, cues);
+                              pose, cues, telem.four_wd_slip_diff_m_s);
 
             g_latest_slip_yaw.store(cues.yaw_residual, std::memory_order_relaxed);
             g_latest_slip_cur.store(cues.current_excess, std::memory_order_relaxed);
@@ -352,60 +352,67 @@ static void control_and_pose_task(void* arg) {
     }
 }
 
-// -------------------- CORE 0: Dedicated 25 Hz INA226 & 20 Hz MMC5983MA Task (Priority 8) --------------------
+// -------------------- CORE 0: 25 Hz 2x/4x INA226 & MMC5983MA Task on I2C_NUM_1 --------------------
 static void i2c_housekeeping_task(void* arg) {
     float current_ema = 0.0f;
-    float batt_v_ema  = 7.80f;
+    float batt_v_ema  = 3.70f * cfg::kBatteryCellCount;
     uint32_t low_batt_consec = 0;
 
     while (true) {
-        if (cfg::kEnableI2cSensors && g_i2c_bus != nullptr) {
-            if (xSemaphoreTake(g_i2c_mutex, pdMS_TO_TICKS(15)) == pdTRUE) {
-                float i_l = 0.0f, v_bus_l = 0.0f, i_r = 0.0f, v_bus_r = 0.0f;
-                esp_err_t err_l = g_ina_left.readCurrentAndVoltage(i_l, v_bus_l);
-                esp_err_t err_r = cfg::kEnableSecondIna226
-                                ? g_ina_right.readCurrentAndVoltage(i_r, v_bus_r)
-                                : ESP_OK;
+        if (g_i2c_sensors_bus != nullptr) {
+            float total_i = 0.0f;
+            float best_v  = 0.0f;
+            uint8_t ok_reads = 0;
+            uint8_t expected_reads = 0;
 
-                if (cfg::kEnableMagnetometer) {
-                    float mx = 0.0f, my = 0.0f, mz = 0.0f;
-                    if (g_mag.readMagUt(mx, my, mz) == ESP_OK) {
-                        g_latest_mag_x.store(mx - g_calib.mag_offset_ut[0], std::memory_order_relaxed);
-                        g_latest_mag_y.store(my - g_calib.mag_offset_ut[1], std::memory_order_relaxed);
-                        g_latest_mag_z.store(mz - g_calib.mag_offset_ut[2], std::memory_order_relaxed);
-                    }
+            for (size_t i = 0; i < cfg::kNumDriveWheels; ++i) {
+                if (!cfg::kEnableInaWheel[i] || !g_ina[i].isOnline()) {
+                    g_latest_ina_amps[i].store(0.0f, std::memory_order_relaxed);
+                    continue;
                 }
-                xSemaphoreGive(g_i2c_mutex);
-
-                if (err_l == ESP_OK || err_r == ESP_OK) {
-                    float abs_l = (err_l == ESP_OK) ? std::fabs(i_l) : 0.0f;
-                    float abs_r = (err_r == ESP_OK) ? std::fabs(i_r) : 0.0f;
-                    g_latest_ina_left_a.store(abs_l, std::memory_order_relaxed);
-                    g_latest_ina_right_a.store(abs_r, std::memory_order_relaxed);
-
-                    float total_i = abs_l + abs_r;
-                    current_ema = cfg::kCurrentEmaAlpha * total_i + (1.0f - cfg::kCurrentEmaAlpha) * current_ema;
-                    g_latest_current_ema_a.store(current_ema, std::memory_order_relaxed);
-
-                    float active_v = (err_l == ESP_OK && v_bus_l > 0.5f) ? v_bus_l : v_bus_r;
-                    // 1-second time-constant battery EMA with hysteresis
-                    batt_v_ema = (active_v > 2.0f) ? (0.08f * active_v + 0.92f * batt_v_ema) : active_v;
-                    g_latest_battery_v.store(batt_v_ema, std::memory_order_relaxed);
-
-                    if (!cfg::kBenchTestNoMotors && active_v > 2.0f) {
-                        if (batt_v_ema < cfg::kBatteryLowCutoffVolts) {
-                            if (++low_batt_consec >= 25) { // 1 full second below 6.40 V
-                                g_low_batt_latched.store(true, std::memory_order_relaxed);
-                                g_motors.emergencyStop();
-                                ESP_LOGE(TAG, "LOW BATTERY CUTOFF (%.2fV < 6.40V for 1s)! Motors halted.", batt_v_ema);
-                            }
-                        } else if (batt_v_ema > cfg::kBatteryRecoverVolts) {
-                            low_batt_consec = 0;
-                            g_low_batt_latched.store(false, std::memory_order_relaxed);
-                        }
-                    }
+                expected_reads++;
+                float amps = 0.0f, volts = 0.0f;
+                if (g_ina[i].readCurrentAndVoltage(amps, volts) == ESP_OK) {
+                    const float abs_a = std::fabs(amps);
+                    g_latest_ina_amps[i].store(abs_a, std::memory_order_relaxed);
+                    total_i += abs_a;
+                    if (volts > best_v) best_v = volts;
+                    ok_reads++;
                 } else {
                     g_i2c_error_count.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+
+            if (ok_reads > 0) {
+                current_ema = cfg::kCurrentEmaAlpha * total_i + (1.0f - cfg::kCurrentEmaAlpha) * current_ema;
+                g_latest_current_ema_a.store(current_ema, std::memory_order_relaxed);
+
+                batt_v_ema = (best_v > 2.0f) ? (0.08f * best_v + 0.92f * batt_v_ema) : best_v;
+                g_latest_battery_v.store(batt_v_ema, std::memory_order_relaxed);
+
+                if (!cfg::kBenchTestNoMotors && best_v > 2.0f) {
+                    if (batt_v_ema < cfg::kBatteryLowCutoffVolts) {
+                        if (++low_batt_consec >= 25) {
+                            g_low_batt_latched.store(true, std::memory_order_relaxed);
+                            g_drive.coastStop();
+                            ESP_LOGE(TAG, "LOW BATTERY CUTOFF (%.2fV < %.2fV for 1s)! Motors halted.",
+                                     batt_v_ema, cfg::kBatteryLowCutoffVolts);
+                        }
+                    } else if (batt_v_ema > cfg::kBatteryRecoverVolts) {
+                        low_batt_consec = 0;
+                        g_low_batt_latched.store(false, std::memory_order_relaxed);
+                    }
+                }
+            } else if (expected_reads > 0) {
+                g_i2c_error_count.fetch_add(1, std::memory_order_relaxed);
+            }
+
+            if (cfg::kEnableMagnetometer && g_boot_mag_ok) {
+                float mx = 0.0f, my = 0.0f, mz = 0.0f;
+                if (g_mag.readMagUt(mx, my, mz) == ESP_OK) {
+                    g_latest_mag_x.store(mx - g_calib.mag_offset_ut[0], std::memory_order_relaxed);
+                    g_latest_mag_y.store(my - g_calib.mag_offset_ut[1], std::memory_order_relaxed);
+                    g_latest_mag_z.store(mz - g_calib.mag_offset_ut[2], std::memory_order_relaxed);
                 }
             }
         }
@@ -423,7 +430,6 @@ static void us100_task(void* arg) {
                 g_latest_us100_mm.store(dist_mm, std::memory_order_relaxed);
                 g_latest_us100_ts_us.store(static_cast<uint64_t>(esp_timer_get_time()), std::memory_order_relaxed);
             } else {
-                // Invalidate stale US-100 distance after 300 ms of unplug/timeout
                 uint64_t age_us = static_cast<uint64_t>(esp_timer_get_time()) -
                                   g_latest_us100_ts_us.load(std::memory_order_relaxed);
                 if (age_us > 300000ULL) {
@@ -442,38 +448,40 @@ static void us100_task(void* arg) {
     }
 }
 
-// -------------------- CORE 0: 15 Hz VL53L8CX 8x8 ToF Task on SPI3_HOST (Priority 10) --------------------
+// -------------------- CORE 0: 15 Hz VL53L8CX 8x8 ToF Task on Dedicated SPI3_HOST --------------------
 static void tof_task(void* arg) {
     auto* tof_dev     = new VL53L8CX_Configuration{};
     auto* tof_results = new VL53L8CX_ResultsData{};
     bool tof_ready    = false;
 
-    // Initialize SPI3_HOST bus exclusively for VL53L8CX
-    spi_bus_config_t buscfg = {};
-    buscfg.mosi_io_num     = cfg::kPinTofMosi;
-    buscfg.miso_io_num     = cfg::kPinTofMiso;
-    buscfg.sclk_io_num     = cfg::kPinTofSclk;
-    buscfg.quadwp_io_num   = -1;
-    buscfg.quadhd_io_num   = -1;
-    buscfg.max_transfer_sz = 32768 + 8; // Supports 32 KB chunks for fast 84 KB firmware load
+    if (cfg::kEnableTofSpi) {
+        spi_bus_config_t buscfg = {};
+        buscfg.mosi_io_num     = cfg::kPinTofMosi;
+        buscfg.miso_io_num     = cfg::kPinTofMiso;
+        buscfg.sclk_io_num     = cfg::kPinTofSclk;
+        buscfg.quadwp_io_num   = -1;
+        buscfg.quadhd_io_num   = -1;
+        buscfg.max_transfer_sz = 32768 + 8;
 
-    if (spi_bus_initialize(cfg::kTofSpiHost, &buscfg, SPI_DMA_CH_AUTO) == ESP_OK) {
-        spi_device_interface_config_t devcfg = {};
-        devcfg.clock_speed_hz = cfg::kTofSpiHz; // 3 MHz
-        devcfg.mode           = 3;              // VL53L8CX uses SPI Mode 3 (CPOL=1, CPHA=1)
-        devcfg.spics_io_num   = cfg::kPinTofCs;
-        devcfg.queue_size     = 1;
+        if (spi_bus_initialize(cfg::kTofSpiHost, &buscfg, SPI_DMA_CH_AUTO) == ESP_OK) {
+            spi_device_interface_config_t devcfg = {};
+            devcfg.clock_speed_hz = cfg::kTofSpiHz;
+            devcfg.mode           = 3;
+            devcfg.spics_io_num   = cfg::kPinTofCs;
+            devcfg.queue_size     = 1;
 
-        if (spi_bus_add_device(cfg::kTofSpiHost, &devcfg, &tof_dev->platform.spi_handle) == ESP_OK) {
-            uint8_t is_alive = 0;
-            if (vl53l8cx_is_alive(tof_dev, &is_alive) == VL53L8CX_STATUS_OK && is_alive) {
-                if (vl53l8cx_init(tof_dev) == VL53L8CX_STATUS_OK) {
-                    vl53l8cx_set_resolution(tof_dev, VL53L8CX_RESOLUTION_8X8);
-                    vl53l8cx_set_ranging_frequency_hz(tof_dev, 15);
-                    vl53l8cx_start_ranging(tof_dev);
-                    tof_ready     = true;
-                    g_boot_tof_ok = true;
-                    ESP_LOGI(TAG, "VL53L8CX 8x8 ToF initialized on SPI3_HOST @ 15 Hz");
+            // Match your vl53l8cx_platform.h SPI handle field name (e.g. spi_handle or handle)
+            if (spi_bus_add_device(cfg::kTofSpiHost, &devcfg, &tof_dev->platform.spi_handle) == ESP_OK) {
+                uint8_t is_alive = 0;
+                if (vl53l8cx_is_alive(tof_dev, &is_alive) == VL53L8CX_STATUS_OK && is_alive) {
+                    if (vl53l8cx_init(tof_dev) == VL53L8CX_STATUS_OK) {
+                        vl53l8cx_set_resolution(tof_dev, VL53L8CX_RESOLUTION_8X8);
+                        vl53l8cx_set_ranging_frequency_hz(tof_dev, 15);
+                        vl53l8cx_start_ranging(tof_dev);
+                        tof_ready     = true;
+                        g_boot_tof_ok = true;
+                        ESP_LOGI(TAG, "VL53L8CX 8x8 ToF initialized on SPI3_HOST @ 15 Hz");
+                    }
                 }
             }
         }
@@ -502,7 +510,7 @@ static void tof_task(void* arg) {
                 }
             }
         }
-        vTaskDelay(pdMS_TO_TICKS(5)); // 200 Hz poll on dedicated SPI3 bus -> <5 ms frame latency
+        vTaskDelay(pdMS_TO_TICKS(5));
     }
 }
 
@@ -520,7 +528,6 @@ static void comms_and_telemetry_task(void* arg) {
         bool is_running = (run_st == static_cast<uint8_t>(RunState::RUNNING)) &&
                           !g_hw_estop_latched.load(std::memory_order_relaxed);
 
-        // Poll incoming commands from Laptop / Web Dashboard over UDP
         if (g_udp.pollLaptopCommand(cmd)) {
             g_last_cmd_rx_us.store(static_cast<uint64_t>(esp_timer_get_time()), std::memory_order_relaxed);
             g_has_received_laptop_cmd.store(true, std::memory_order_relaxed);
@@ -536,22 +543,19 @@ static void comms_and_telemetry_task(void* arg) {
                 g_surface_id.store(cmd.surface_id, std::memory_order_relaxed);
                 surf_id = cmd.surface_id;
             }
-            // Do not allow laptop heartbeat to override a physical hardware E-stop
             if (!g_hw_estop_latched.load(std::memory_order_relaxed) && cmd.logging_state <= 2) {
                 g_run_state.store(cmd.logging_state, std::memory_order_relaxed);
                 run_st     = cmd.logging_state;
                 is_running = (run_st == static_cast<uint8_t>(RunState::RUNNING));
             }
-            g_motors.setWheelSpeedTargets(cmd.target_v_left, cmd.target_v_right);
+            g_drive.setSideSpeedTargets(cmd.target_v_left, cmd.target_v_right);
         }
 
-        // Stream raw 2 kHz IMU batches in Mode 1
         while (xQueueReceive(g_imu_raw_queue, &s_comms_raw, 0) == pdTRUE) {
             if (!live_mode && is_running) {
                 g_udp.sendTelemetryFrame(MsgType::IMU_RAW, surf_id, &s_comms_raw, sizeof(s_comms_raw));
             }
         }
-
         while (xQueueReceive(g_window_queue, &s_comms_win, 0) == pdTRUE) {
             if (live_mode) {
                 g_link.sendPacket(MsgType::WINDOW, &s_comms_win, sizeof(s_comms_win));
@@ -585,6 +589,11 @@ static void comms_and_telemetry_task(void* arg) {
 
         if (now_ms - last_10hz_ms >= 100) {
             last_10hz_ms = now_ms;
+            DriveTelemetry d_snap{};
+            portENTER_CRITICAL(&g_drive_telem_mux);
+            d_snap = g_latest_drive_telem;
+            portEXIT_CRITICAL(&g_drive_telem_mux);
+
             float batt_v  = g_latest_battery_v.load(std::memory_order_relaxed);
             float cur_ema = g_latest_current_ema_a.load(std::memory_order_relaxed);
 
@@ -592,18 +601,18 @@ static void comms_and_telemetry_task(void* arg) {
             s_comms_diag.mode_live_mapping  = live_mode ? 1 : 0;
             s_comms_diag.run_state          = g_hw_estop_latched.load() ? 0 : run_st;
             s_comms_diag.active_surface_id  = surf_id;
+            s_comms_diag.num_wheels         = static_cast<uint8_t>(cfg::kNumDriveWheels);
             s_comms_diag.batt_volts         = batt_v;
-            s_comms_diag.ina_left_amps      = g_latest_ina_left_a.load(std::memory_order_relaxed);
-            s_comms_diag.ina_right_amps     = g_latest_ina_right_a.load(std::memory_order_relaxed);
+            for (size_t i = 0; i < 4; ++i) {
+                s_comms_diag.ina_amps[i]    = g_latest_ina_amps[i].load(std::memory_order_relaxed);
+                s_comms_diag.pcnt_total[i]  = d_snap.pcnt_total[i];
+                s_comms_diag.v_wheel_m_s[i] = d_snap.v_wheel_m_s[i];
+                s_comms_diag.pwm_pct[i]     = d_snap.pwm_pct[i];
+            }
             s_comms_diag.current_ema_amps   = cur_ema;
             s_comms_diag.power_watts        = batt_v * cur_ema;
-            s_comms_diag.pcnt_left_total    = g_motors.totalLeftCounts();
-            s_comms_diag.pcnt_right_total   = g_motors.totalRightCounts();
-            s_comms_diag.v_left_m_s         = g_latest_v_left.load(std::memory_order_relaxed);
-            s_comms_diag.v_right_m_s        = g_latest_v_right.load(std::memory_order_relaxed);
-            s_comms_diag.v_target_m_s       = g_motors.targetLeftSpeed();
-            s_comms_diag.pwm_left_pct       = g_motors.pwmLeftPct();
-            s_comms_diag.pwm_right_pct      = g_motors.pwmRightPct();
+            s_comms_diag.v_target_left_m_s  = g_drive.targetLeftSpeed();
+            s_comms_diag.v_target_right_m_s = g_drive.targetRightSpeed();
             s_comms_diag.ax_raw_g           = g_last_avg_ax;
             s_comms_diag.ay_raw_g           = g_last_avg_ay;
             s_comms_diag.az_raw_g           = g_last_avg_az;
@@ -621,6 +630,7 @@ static void comms_and_telemetry_task(void* arg) {
             s_comms_diag.slip_score         = g_latest_slip_score.load(std::memory_order_relaxed);
             s_comms_diag.us100_mm           = g_latest_us100_mm.load(std::memory_order_relaxed);
             s_comms_diag.us100_temp_c       = g_latest_us100_temp_c.load(std::memory_order_relaxed);
+            s_comms_diag.ina_online_mask    = g_ina_online_mask.load(std::memory_order_relaxed);
             s_comms_diag.imu_fifo_overflows = g_imu.fifoOverflowCount() + g_imu_ring.overflowCount();
             s_comms_diag.i2c_error_count    = g_i2c_error_count.load(std::memory_order_relaxed);
             s_comms_diag.uart_tx_frames     = g_link.txFrames();
@@ -649,14 +659,14 @@ static void comms_and_telemetry_task(void* arg) {
                 g_link.sendPacket(MsgType::STATUS, &st, sizeof(st));
             }
 
-            ESP_LOGI(TAG, "[%s | %s | %s] US100=%u mm (%dC) | RMS=%.3fg | Batt=%.2fV | PCNT=(%ld,%ld) | IMU_OVF=%lu",
+            ESP_LOGI(TAG, "[%uWD | %s | %s] US100=%u mm | RMS=%.3fg | I_tot=%.2fA | Batt=%.2fV | IMU_OVF=%lu",
+                     static_cast<unsigned>(cfg::kNumDriveWheels),
                      live_mode ? "MODE2:LUCKFOX" : "MODE1:UDP",
                      kSurfaceNames[surf_id % 6],
-                     is_running ? "RUN" : (g_hw_estop_latched.load() ? "ESTOP" : "STOP"),
-                     g_latest_us100_mm.load(), g_latest_us100_temp_c.load(),
-                     g_latest_accel_rms.load(), g_latest_battery_v.load(),
-                     static_cast<long>(g_motors.totalLeftCounts()),
-                     static_cast<long>(g_motors.totalRightCounts()),
+                     g_latest_us100_mm.load(),
+                     g_latest_accel_rms.load(),
+                     g_latest_current_ema_a.load(),
+                     g_latest_battery_v.load(),
                      static_cast<unsigned long>(g_imu.fifoOverflowCount() + g_imu_ring.overflowCount()));
         }
         vTaskDelay(pdMS_TO_TICKS(5));
@@ -664,7 +674,6 @@ static void comms_and_telemetry_task(void* arg) {
 }
 
 extern "C" void app_main(void) {
-    // Standard NVS erase-on-error initialization pattern
     esp_err_t nvs_ret = nvs_flash_init();
     if (nvs_ret == ESP_ERR_NVS_NO_FREE_PAGES || nvs_ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
@@ -675,7 +684,6 @@ extern "C" void app_main(void) {
     StorageManager::init();
     StorageManager::loadCalibration(g_calib);
 
-    // Configure Mode Switch (GPIO 3), E-Stop Button (GPIO 0), and Status LED (GPIO 38)
     gpio_config_t btn_cfg = {};
     btn_cfg.mode         = GPIO_MODE_INPUT;
     btn_cfg.pin_bit_mask = (1ULL << cfg::kPinModeSwitch) | (1ULL << cfg::kPinEstopButton);
@@ -683,36 +691,45 @@ extern "C" void app_main(void) {
     btn_cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
     ESP_ERROR_CHECK(gpio_config(&btn_cfg));
 
-    gpio_config_t led_cfg = {};
-    led_cfg.mode         = GPIO_MODE_OUTPUT;
-    led_cfg.pin_bit_mask = (1ULL << cfg::kPinStatusLed);
-    ESP_ERROR_CHECK(gpio_config(&led_cfg));
+    if constexpr (cfg::kPinStatusLed != GPIO_NUM_NC) {
+        gpio_config_t led_cfg = {};
+        led_cfg.mode         = GPIO_MODE_OUTPUT;
+        led_cfg.pin_bit_mask = (1ULL << cfg::kPinStatusLed);
+        ESP_ERROR_CHECK(gpio_config(&led_cfg));
+    }
 
-    g_i2c_mutex     = xSemaphoreCreateMutex();
     g_window_queue  = xQueueCreate(4, sizeof(WindowPayload));
     g_imu_raw_queue = xQueueCreate(8, sizeof(ImuRawBatchPayload));
     g_pose_queue    = xQueueCreate(8, sizeof(PosePayload));
     g_tof_queue     = xQueueCreate(4, sizeof(TofPayload));
 
-    if (cfg::kEnableI2cSensors) {
+    // Initialize Secondary I2C_NUM_1 Bus (GPIO 11/12 @ 400 kHz) for 2x/4x R002 INA226 & MMC5983MA
+    bool any_i2c1_sensor = cfg::kEnableMagnetometer;
+    for (size_t i = 0; i < cfg::kNumDriveWheels; ++i) any_i2c1_sensor |= cfg::kEnableInaWheel[i];
+
+    if (any_i2c1_sensor) {
         i2c_master_bus_config_t bus_cfg = {};
-        bus_cfg.i2c_port          = cfg::kI2cPortNum;
-        bus_cfg.sda_io_num        = cfg::kPinI2cSda;
-        bus_cfg.scl_io_num        = cfg::kPinI2cScl;
+        bus_cfg.i2c_port          = cfg::kSensorsI2cPort;
+        bus_cfg.sda_io_num        = cfg::kPinSensorsSda;
+        bus_cfg.scl_io_num        = cfg::kPinSensorsScl;
         bus_cfg.clk_source        = I2C_CLK_SRC_DEFAULT;
         bus_cfg.glitch_ignore_cnt = 7;
         bus_cfg.flags.enable_internal_pullup = true;
-        ESP_ERROR_CHECK(i2c_new_master_bus(&bus_cfg, &g_i2c_bus));
+        ESP_ERROR_CHECK(i2c_new_master_bus(&bus_cfg, &g_i2c_sensors_bus));
 
-        // Register INA226 & MMC5983MA at 400 kHz max spec (VL53L8CX registers at kI2cFreqHz)
-        g_boot_ina_l_ok = (g_ina_left.init(g_i2c_bus, cfg::kIna226LeftAddr, cfg::kI2cStdFastHz,
-                                        cfg::kIna226ShuntOhms, cfg::kIna226MaxAmp) == ESP_OK);
-        if (cfg::kEnableSecondIna226) {
-            g_boot_ina_r_ok = (g_ina_right.init(g_i2c_bus, cfg::kIna226RightAddr, cfg::kI2cStdFastHz,
-                                                cfg::kIna226ShuntOhms, cfg::kIna226MaxAmp) == ESP_OK);
+        uint8_t mask = 0;
+        for (size_t i = 0; i < cfg::kNumDriveWheels; ++i) {
+            if (cfg::kEnableInaWheel[i]) {
+                if (g_ina[i].init(g_i2c_sensors_bus, cfg::kIna226Addrs[i], cfg::kSensorsI2cHz,
+                                  cfg::kIna226ShuntOhms, cfg::kIna226MaxAmp) == ESP_OK) {
+                    mask |= static_cast<uint8_t>(1U << i);
+                }
+            }
         }
+        g_ina_online_mask.store(mask, std::memory_order_relaxed);
+
         if (cfg::kEnableMagnetometer) {
-            g_boot_mag_ok = (g_mag.init(g_i2c_bus, cfg::kI2cStdFastHz) == ESP_OK);
+            g_boot_mag_ok = (g_mag.init(g_i2c_sensors_bus, cfg::kSensorsI2cHz) == ESP_OK);
         }
     }
 
@@ -723,8 +740,7 @@ extern "C" void app_main(void) {
         }
     }
 
-    // Apply calibrated wheel diameter and track width from SPIFFS blob
-    g_motors.init(g_calib.wheel_diameter_m);
+    g_drive.init(g_calib.wheel_diameter_m);
     g_pose_est.setTrackWidth(g_calib.track_width_m);
     g_link.init();
     g_udp.initSoftAp();
@@ -732,12 +748,11 @@ extern "C" void app_main(void) {
     TaskHandle_t imu_task_handle = nullptr;
     xTaskCreatePinnedToCore(imu_task, "imu_task", 4096, nullptr, 24, &imu_task_handle, 1);
     if (cfg::kEnableImu) {
-        g_boot_imu_ok = (g_imu.init(cfg::kImuSpiHost, cfg::kPinImuMosi, cfg::kPinImuMiso,
-                                    cfg::kPinImuSclk, cfg::kPinImuCs, cfg::kPinImuInt1,
-                                    imu_task_handle) == ESP_OK);
+        g_boot_imu_ok = (g_imu.initDedicatedI2c(cfg::kImuI2cPort, cfg::kPinImuSda, cfg::kPinImuScl,
+                                                cfg::kImuI2cAddr, cfg::kImuI2cHz,
+                                                cfg::kPinImuInt1, imu_task_handle) == ESP_OK);
     }
 
-    // Spawn tasks with safe stack sizes verified against frame sizes
     xTaskCreatePinnedToCore(control_and_pose_task,    "ctrl_pose", 4096,  nullptr, 20, nullptr, 1);
     xTaskCreatePinnedToCore(dsp_task,                 "dsp_task",  8192,  nullptr, 18, nullptr, 1);
     xTaskCreatePinnedToCore(tof_task,                 "tof_task",  10240, nullptr, 10, nullptr, 0);
@@ -753,12 +768,18 @@ extern "C" void app_main(void) {
     ESP_ERROR_CHECK(esp_timer_start_periodic(btn_timer, 5000));
 
     vTaskDelay(pdMS_TO_TICKS(500));
-    ESP_LOGI(TAG, "================ BOOT SENSOR SELF-TEST TABLE ================");
-    ESP_LOGI(TAG, "  ICM-42688-P (SPI2 DMA 2kHz) : %s", g_boot_imu_ok   ? "OK" : "FAIL");
-    ESP_LOGI(TAG, "  VL53L8CX 8x8 ToF (I2C0)     : %s", g_boot_tof_ok   ? "OK" : "FAIL");
-    ESP_LOGI(TAG, "  INA226 Left  (0x40 @ 400kHz): %s", g_boot_ina_l_ok ? "OK" : "FAIL");
-    ESP_LOGI(TAG, "  INA226 Right (0x41 @ 400kHz): %s", g_boot_ina_r_ok ? "OK" : "FAIL");
-    ESP_LOGI(TAG, "  MMC5983MA Mag(0x30 @ 400kHz): %s", g_boot_mag_ok   ? "OK" : "FAIL");
+    const char* ina_lbl[4] = {"INA226 FL/L (0x40)", "INA226 FR/R (0x41)", "INA226 RL   (0x44)", "INA226 RR   (0x45)"};
+    ESP_LOGI(TAG, "================ BOOT SENSOR SELF-TEST (%uWD ZK-BM1) ================",
+             static_cast<unsigned>(cfg::kNumDriveWheels));
+    ESP_LOGI(TAG, "  ICM-42688-P (I2C0 1MHz 0x68): %s", g_boot_imu_ok   ? "OK" : "FAIL");
+    ESP_LOGI(TAG, "  VL53L8CX 8x8 ToF (SPI3 3MHz): %s", g_boot_tof_ok   ? "OK" : "FAIL");
+    for (size_t i = 0; i < 4; ++i) {
+        const char* st = (i >= cfg::kNumDriveWheels || !cfg::kEnableInaWheel[i])
+                         ? "SKIPPED"
+                         : (g_ina[i].isOnline() ? "OK" : "FAIL");
+        ESP_LOGI(TAG, "  %-28s: %s", ina_lbl[i], st);
+    }
+    ESP_LOGI(TAG, "  MMC5983MA Mag(I2C1 0x30)    : %s", cfg::kEnableMagnetometer ? (g_boot_mag_ok ? "OK" : "FAIL") : "SKIPPED");
     ESP_LOGI(TAG, "  US-100 Ultrasonic (UART2)   : %s", g_boot_us100_ok ? "OK" : "FAIL");
-    ESP_LOGI(TAG, "=============================================================");
+    ESP_LOGI(TAG, "=====================================================================");
 }

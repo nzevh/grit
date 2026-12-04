@@ -11,12 +11,16 @@ public:
                    uint32_t scl_speed_hz, float shunt_ohms, float max_amps);
     esp_err_t readCurrentAndVoltage(float& current_amps, float& bus_volts);
 
+    bool isOnline() const noexcept { return online_; }
+    float currentLsbAmps() const noexcept { return current_lsb_; }
+
 private:
     esp_err_t writeReg16(uint8_t reg, uint16_t val);
     esp_err_t readReg16(uint8_t reg, uint16_t& val);
 
     i2c_master_dev_handle_t dev_{nullptr};
-    float current_lsb_{0.0001f};
+    float current_lsb_{0.0003052f};
+    bool  online_{false};
 };
 
 } // namespace robot

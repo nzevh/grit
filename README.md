@@ -1,4 +1,4 @@
-# Grit
+# grit
 
 **Camera-free terrain mapping by feel.** *(formerly Project NEUMA)*
 

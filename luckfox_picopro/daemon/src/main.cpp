@@ -1,5 +1,6 @@
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
@@ -32,6 +33,10 @@ static std::atomic<bool> g_running{true};
 
 static void sig_handler(int) {
     g_running.store(false);
+}
+
+static inline float safe_num(float v) noexcept {
+    return std::isfinite(v) ? v : 0.0f;
 }
 
 static void set_realtime_fifo_priority(int priority, const char* thread_name) {
@@ -196,7 +201,7 @@ int main(int argc, char** argv) {
     std::string uart_dev    = "/dev/ttyS3";
     std::string model_path  = "/root/neuma/terrain_cnn_rv1106.rknn";
     std::string out_dir     = dir_exists("/mnt/sdcard/neuma_maps") ? "/mnt/sdcard/neuma_maps" : "/root/neuma/maps";
-    std::string laptop_ip   = "172.32.0.100"; // Default Ubuntu RNDIS host IP
+    std::string laptop_ip   = "172.32.0.100";
     uint16_t    laptop_port = 9998;
     bool        self_test   = false;
 
@@ -233,7 +238,7 @@ int main(int argc, char** argv) {
         std::cout << "[UART] Listening on " << uart_dev << " @ 921600 baud (COBS + CRC16)\n";
     }
 
-    // Non-blocking UDP socket for streaming live telemetry & 5cm voxel deltas over USB RNDIS to Ubuntu PC
+    // Non-blocking UDP socket for streaming live telemetry & 5cm voxel deltas over USB RNDIS
     int udp_sock = socket(AF_INET, SOCK_DGRAM, 0);
     sockaddr_in dest_addr{};
     dest_addr.sin_family = AF_INET;
@@ -250,7 +255,7 @@ int main(int argc, char** argv) {
     SysDiagPayload      latest_esp_diag{};
 
     uint16_t tx_seq = 0;
-    std::atomic<uint32_t> crc_drops{0}, rx_windows{0}, rx_poses{0}, rx_tofs{0};
+    std::atomic<uint32_t> crc_drops{0}, rx_windows{0}, rx_poses{0}, rx_tofs{0}, rx_diags{0};
 
     // Thread 2: NPU Inference Worker (SCHED_FIFO Priority 75)
     std::thread npu_thread([&]() {
@@ -278,13 +283,13 @@ int main(int argc, char** argv) {
         }
     });
 
-    // Thread 3: Live RNDIS Telemetry Broadcaster & Periodic Map Exporter (SCHED_FIFO Priority 60)
+    // Thread 3: Live 10 Hz RNDIS Telemetry Broadcaster & Periodic Map Exporter (SCHED_FIFO Priority 60)
     std::thread export_thread([&]() {
         set_realtime_fifo_priority(60, "TelemetryAndMapThread");
         auto last_file_export = std::chrono::steady_clock::now();
 
         while (g_running.load()) {
-            usleep(100000); // 10 Hz RNDIS telemetry stream to Ubuntu dashboard
+            usleep(100000); // 10 Hz
             float lf_cpu = 0.0f, lf_temp = 42.0f, lf_ram = 96.0f;
             read_luckfox_system_health(lf_cpu, lf_temp, lf_ram);
 
@@ -304,30 +309,74 @@ int main(int argc, char** argv) {
                 std::ostringstream ss;
                 ss << "{\"type\":\"neuma_dual_telemetry\","
                    << "\"npu_class\":" << static_cast<int>(ev_copy.class_id) << ","
-                   << "\"npu_conf\":" << ev_copy.confidence << ","
-                   << "\"npu_ms\":" << ev_copy.infer_time_ms << ","
-                   << "\"probs\":[" << ev_copy.probs[0] << "," << ev_copy.probs[1] << ","
-                   << ev_copy.probs[2] << "," << ev_copy.probs[3] << "," << ev_copy.probs[4] << "],"
-                   << "\"lf_cpu\":" << lf_cpu << ",\"lf_temp\":" << lf_temp << ",\"lf_ram_mb\":" << lf_ram << ","
-                   << "\"rx_win\":" << rx_windows.load() << ",\"rx_pose\":" << rx_poses.load()
-                   << ",\"rx_tof\":" << rx_tofs.load() << ",\"crc_drops\":" << crc_drops.load() << ","
+                   << "\"npu_conf\":" << safe_num(ev_copy.confidence) << ","
+                   << "\"npu_ms\":" << safe_num(ev_copy.infer_time_ms) << ","
+                   << "\"probs\":[" << safe_num(ev_copy.probs[0]) << "," << safe_num(ev_copy.probs[1]) << ","
+                   << safe_num(ev_copy.probs[2]) << "," << safe_num(ev_copy.probs[3]) << ","
+                   << safe_num(ev_copy.probs[4]) << "],"
+                   << "\"lf_cpu\":" << safe_num(lf_cpu) << ","
+                   << "\"lf_temp\":" << safe_num(lf_temp) << ","
+                   << "\"lf_ram_mb\":" << safe_num(lf_ram) << ","
+                   << "\"rx_win\":" << rx_windows.load() << ","
+                   << "\"rx_pose\":" << rx_poses.load() << ","
+                   << "\"rx_tof\":" << rx_tofs.load() << ","
+                   << "\"rx_diag\":" << rx_diags.load() << ","
+                   << "\"crc_drops\":" << crc_drops.load() << ","
                    << "\"mapped_cells\":" << mapper.mappedCellCount() << ","
                    << "\"wheel_cells\":" << mapper.wheelCrossedCount() << ","
-                   << "\"z_drift\":" << mapper.zDriftOffsetM() << ","
-                   << "\"x\":" << pose_copy.x << ",\"y\":" << pose_copy.y << ",\"z\":" << pose_copy.z << ","
-                   << "\"yaw\":" << pose_copy.yaw << ",\"pitch\":" << pose_copy.pitch << ",\"roll\":" << pose_copy.roll << ","
-                   << "\"batt_v\":" << diag_copy.batt_volts << ",\"cur_l\":" << diag_copy.ina_left_amps
-                   << ",\"cur_r\":" << diag_copy.ina_right_amps << ",\"cur_ema\":" << diag_copy.current_ema_amps << ","
-                   << "\"pcnt_l\":" << diag_copy.pcnt_left_total << ",\"pcnt_r\":" << diag_copy.pcnt_right_total << ","
-                   << "\"pwm_l\":" << diag_copy.pwm_left_pct << ",\"pwm_r\":" << diag_copy.pwm_right_pct << ","
-                   << "\"rms_g\":" << diag_copy.accel_rms_g << ",\"imu_temp\":" << diag_copy.imu_temp_c << ","
-                   << "\"us100_mm\":" << diag_copy.us100_mm << ",\"us100_temp\":" << static_cast<int>(diag_copy.us100_temp_c) << ","
-                   << "\"rtt_us\":" << diag_copy.link_rtt_us << ",\"imu_ovf\":" << diag_copy.imu_fifo_overflows << ","
+                   << "\"z_drift\":" << safe_num(mapper.zDriftOffsetM()) << ","
+                   << "\"x\":" << safe_num(pose_copy.x) << ","
+                   << "\"y\":" << safe_num(pose_copy.y) << ","
+                   << "\"z\":" << safe_num(pose_copy.z) << ","
+                   << "\"yaw\":" << safe_num(pose_copy.yaw) << ","
+                   << "\"pitch\":" << safe_num(pose_copy.pitch) << ","
+                   << "\"roll\":" << safe_num(pose_copy.roll) << ","
+                   << "\"mode2\":" << static_cast<int>(diag_copy.mode_live_mapping) << ","
+                   << "\"run_state\":" << static_cast<int>(diag_copy.run_state) << ","
+                   << "\"surf_id\":" << static_cast<int>(diag_copy.active_surface_id) << ","
+                   << "\"num_wheels\":" << static_cast<int>(diag_copy.num_wheels) << ","
+                   << "\"ina_mask\":" << static_cast<int>(diag_copy.ina_online_mask) << ","
+                   << "\"batt_v\":" << safe_num(diag_copy.batt_volts) << ","
+                   << "\"ina_amps\":[" << safe_num(diag_copy.ina_amps[0]) << ","
+                                       << safe_num(diag_copy.ina_amps[1]) << ","
+                                       << safe_num(diag_copy.ina_amps[2]) << ","
+                                       << safe_num(diag_copy.ina_amps[3]) << "],"
+                   << "\"cur_ema\":" << safe_num(diag_copy.current_ema_amps) << ","
+                   << "\"power_w\":" << safe_num(diag_copy.power_watts) << ","
+                   << "\"pcnt\":[" << diag_copy.pcnt_total[0] << ","
+                                   << diag_copy.pcnt_total[1] << ","
+                                   << diag_copy.pcnt_total[2] << ","
+                                   << diag_copy.pcnt_total[3] << "],"
+                   << "\"v_wheels\":[" << safe_num(diag_copy.v_wheel_m_s[0]) << ","
+                                       << safe_num(diag_copy.v_wheel_m_s[1]) << ","
+                                       << safe_num(diag_copy.v_wheel_m_s[2]) << ","
+                                       << safe_num(diag_copy.v_wheel_m_s[3]) << "],"
+                   << "\"v_tgt_l\":" << safe_num(diag_copy.v_target_left_m_s) << ","
+                   << "\"v_tgt_r\":" << safe_num(diag_copy.v_target_right_m_s) << ","
+                   << "\"pwm\":[" << safe_num(diag_copy.pwm_pct[0]) << ","
+                                  << safe_num(diag_copy.pwm_pct[1]) << ","
+                                  << safe_num(diag_copy.pwm_pct[2]) << ","
+                                  << safe_num(diag_copy.pwm_pct[3]) << "],"
+                   << "\"rms_g\":" << safe_num(diag_copy.accel_rms_g) << ","
+                   << "\"imu_temp\":" << safe_num(diag_copy.imu_temp_c) << ","
+                   << "\"cue_yaw\":" << safe_num(diag_copy.slip_yaw_cue) << ","
+                   << "\"cue_cur\":" << safe_num(diag_copy.slip_cur_cue) << ","
+                   << "\"cue_vib\":" << safe_num(diag_copy.slip_vib_cue) << ","
+                   << "\"slip\":" << safe_num(diag_copy.slip_score) << ","
+                   << "\"us100_mm\":" << diag_copy.us100_mm << ","
+                   << "\"us100_temp\":" << static_cast<int>(diag_copy.us100_temp_c) << ","
+                   << "\"rtt_us\":" << diag_copy.link_rtt_us << ","
+                   << "\"imu_ovf\":" << diag_copy.imu_fifo_overflows << ","
+                   << "\"i2c_err\":" << diag_copy.i2c_error_count << ","
+                   << "\"sram_b\":" << diag_copy.free_sram_bytes << ","
+                   << "\"psram_b\":" << diag_copy.free_psram_bytes << ","
                    << "\"cells\":[";
                 for (size_t i = 0; i < deltas.size(); ++i) {
                     if (i > 0) ss << ",";
-                    ss << "[" << deltas[i].gx << "," << deltas[i].gy << "," << deltas[i].height_m << ","
-                       << static_cast<int>(deltas[i].dominant_class) << "," << deltas[i].roughness_g << "]";
+                    ss << "[" << deltas[i].gx << "," << deltas[i].gy << ","
+                       << safe_num(deltas[i].height_m) << ","
+                       << static_cast<int>(deltas[i].dominant_class) << ","
+                       << safe_num(deltas[i].roughness_g) << "]";
                 }
                 ss << "]}";
                 std::string json_str = ss.str();
@@ -338,8 +387,11 @@ int main(int argc, char** argv) {
             auto now = std::chrono::steady_clock::now();
             if (std::chrono::duration_cast<std::chrono::seconds>(now - last_file_export).count() >= 5) {
                 last_file_export = now;
-                std::cout << "[DAEMON] WIN=" << rx_windows.load() << " POSE=" << rx_poses.load()
-                          << " TOF=" << rx_tofs.load() << " MAPPED=" << mapper.mappedCellCount()
+                std::cout << "[DAEMON] " << static_cast<int>(diag_copy.num_wheels) << "WD"
+                          << " | WIN=" << rx_windows.load()
+                          << " POSE=" << rx_poses.load()
+                          << " TOF=" << rx_tofs.load()
+                          << " MAPPED=" << mapper.mappedCellCount()
                           << " CRC_DROPS=" << crc_drops.load() << "\n";
                 if (saving_to_sdcard && (rx_poses.load() > 0 || rx_tofs.load() > 0)) {
                     mapper.exportPlyAndCsv(out_dir + "/neuma_map_raw", false);
@@ -399,6 +451,7 @@ int main(int argc, char** argv) {
                                 } else if (type == MsgType::SYS_DIAG && pl_len == sizeof(SysDiagPayload)) {
                                     std::lock_guard<std::mutex> lk(state_mutex);
                                     std::memcpy(&latest_esp_diag, pl, sizeof(SysDiagPayload));
+                                    rx_diags++;
                                 }
                             } else {
                                 crc_drops++;

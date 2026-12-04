@@ -41,23 +41,22 @@ struct StatusPayload {
     uint8_t  cpu_load;
 };
 
+// 196-byte unified 2WD/4WD diagnostics payload
 struct SysDiagPayload {
     uint64_t timestamp_us;
     uint8_t  mode_live_mapping;
     uint8_t  run_state;
     uint8_t  active_surface_id;
+    uint8_t  num_wheels;          // 2 (2WD + front casters) or 4 (4WD)
     float    batt_volts;
-    float    ina_left_amps;
-    float    ina_right_amps;
+    float    ina_amps[4];         // [0]=FL/L, [1]=FR/R, [2]=RL, [3]=RR
     float    current_ema_amps;
     float    power_watts;
-    int32_t  pcnt_left_total;
-    int32_t  pcnt_right_total;
-    float    v_left_m_s;
-    float    v_right_m_s;
-    float    v_target_m_s;
-    float    pwm_left_pct;
-    float    pwm_right_pct;
+    int32_t  pcnt_total[4];       // [0]=FL/L, [1]=FR/R, [2]=RL, [3]=RR
+    float    v_wheel_m_s[4];      // [0]=FL/L, [1]=FR/R, [2]=RL, [3]=RR
+    float    v_target_left_m_s;
+    float    v_target_right_m_s;
+    float    pwm_pct[4];          // [0]=FL/L, [1]=FR/R, [2]=RL, [3]=RR
     float    ax_raw_g, ay_raw_g, az_raw_g;
     float    gx_rad_s, gy_rad_s, gz_rad_s;
     float    imu_temp_c;
@@ -69,6 +68,7 @@ struct SysDiagPayload {
     float    slip_score;
     uint16_t us100_mm;
     int8_t   us100_temp_c;
+    uint8_t  ina_online_mask;     // Bitmask: bit0=FL, bit1=FR, bit2=RL, bit3=RR
     uint32_t imu_fifo_overflows;
     uint32_t i2c_error_count;
     uint32_t uart_tx_frames;

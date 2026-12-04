@@ -15,8 +15,8 @@ ESP32_UDP_PORT = 9999
 LUCKFOX_PORT   = 9998
 WS_PORT        = 8765
 
-SYS_DIAG_FMT = "<QBBBfffffiifffffffffffBBBBffffffHbIIIIIIIII"
-SYS_DIAG_LEN = struct.calcsize("<QBBBfffffiifffffffffffffffffffHbIIIIIIIII")
+SYS_DIAG_FMT = "<QBBBBf4fff4i4fff4f3f3fff3f4fHbB9I"
+SYS_DIAG_LEN = struct.calcsize(SYS_DIAG_FMT)  # Exactly 196 bytes
 
 connected_clients = set()
 
@@ -93,25 +93,21 @@ async def udp_listener_loop():
                     "x": x, "y": y, "z": z, "yaw": yaw, "pitch": pitch, "roll": roll,
                     "speed": spd, "slip": slip
                 }))
+
             elif msg_type == 0x06 and len(payload) == SYS_DIAG_LEN:
-                vals = struct.unpack("<QBBBfffffiifffffffffffffffffffHbIIIIIIIII", payload)
+                v = struct.unpack(SYS_DIAG_FMT, payload)
                 websockets.broadcast(connected_clients, json.dumps({
                     "type": "esp32_sys_diag",
-                    "ts_us": vals[0], "mode2": vals[1], "run_state": vals[2], "surf_id": vals[3],
-                    "batt_v": vals[4], "ina_l": vals[5], "ina_r": vals[6], "cur_ema": vals[7],
-                    "power_w": vals[8], "pcnt_l": vals[9], "pcnt_r": vals[10],
-                    "v_l": vals[11], "v_r": vals[12], "v_target": vals[13],
-                    "pwm_l": vals[14], "pwm_r": vals[15],
-                    "ax": vals[16], "ay": vals[17], "az": vals[18],
-                    "gx": vals[19], "gy": vals[20], "gz": vals[21],
-                    "imu_temp": vals[22], "rms_g": vals[23],
-                    "mx": vals[24], "my": vals[25], "mz": vals[26],
-                    "cue_yaw": vals[27], "cue_cur": vals[28], "cue_vib": vals[29], "slip": vals[30],
-                    "us100_mm": vals[31], "us100_temp": vals[32],
-                    "imu_ovf": vals[33], "i2c_err": vals[34],
-                    "uart_tx": vals[35], "uart_drops": vals[36],
-                    "udp_tx": vals[37], "udp_drops": vals[38],
-                    "rtt_us": vals[39], "sram_b": vals[40], "psram_b": vals[41]
+                    "ts_us": v[0], "mode2": v[1], "run_state": v[2], "surf_id": v[3], "num_wheels": v[4],
+                    "batt_v": v[5], "ina_amps": list(v[6:10]), "cur_ema": v[10], "power_w": v[11],
+                    "pcnt": list(v[12:16]), "v_wheels": list(v[16:20]),
+                    "v_tgt_l": v[20], "v_tgt_r": v[21], "pwm": list(v[22:26]),
+                    "ax": v[26], "ay": v[27], "az": v[28], "gx": v[29], "gy": v[30], "gz": v[31],
+                    "imu_temp": v[32], "rms_g": v[33], "mx": v[34], "my": v[35], "mz": v[36],
+                    "cue_yaw": v[37], "cue_cur": v[38], "cue_vib": v[39], "slip": v[40],
+                    "us100_mm": v[41], "us100_temp": v[42], "ina_mask": v[43],
+                    "imu_ovf": v[44], "i2c_err": v[45], "uart_tx": v[46], "uart_drops": v[47],
+                    "udp_tx": v[48], "udp_drops": v[49], "rtt_us": v[50], "sram_b": v[51], "psram_b": v[52]
                 }))
 
         await asyncio.sleep(0.004)

@@ -7,7 +7,7 @@ idf_component_register(
         us100_uart
         ina226
         mmc5983ma
-        tb6612_motor
+        zkbm1_motor
         vl53l8cx
         nvs_flash
         spiffs

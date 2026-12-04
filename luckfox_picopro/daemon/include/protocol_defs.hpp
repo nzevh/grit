@@ -10,7 +10,8 @@ enum class MsgType : uint8_t {
     TOF      = 0x03,
     CLASS    = 0x04,
     STATUS   = 0x05,
-    SYS_DIAG = 0x06
+    SYS_DIAG = 0x06,
+    IMU_RAW  = 0x07 // Mode 1 Wi-Fi UDP only (kept in enum for protocol parity)
 };
 
 #pragma pack(push, 1)
@@ -48,23 +49,22 @@ struct StatusPayload {
     uint8_t  cpu_load;
 };
 
+// Unified 2WD / 4WD hardware diagnostics payload (must match esp32s3/main/luckfox_link.hpp)
 struct SysDiagPayload {
     uint64_t timestamp_us;
     uint8_t  mode_live_mapping;
     uint8_t  run_state;
     uint8_t  active_surface_id;
+    uint8_t  num_wheels;          // 2 (2WD + front casters) or 4 (4WD)
     float    batt_volts;
-    float    ina_left_amps;
-    float    ina_right_amps;
+    float    ina_amps[4];         // [0]=FL/L (0x40), [1]=FR/R (0x41), [2]=RL (0x44), [3]=RR (0x45)
     float    current_ema_amps;
     float    power_watts;
-    int32_t  pcnt_left_total;
-    int32_t  pcnt_right_total;
-    float    v_left_m_s;
-    float    v_right_m_s;
-    float    v_target_m_s;
-    float    pwm_left_pct;
-    float    pwm_right_pct;
+    int32_t  pcnt_total[4];       // [0]=FL/L, [1]=FR/R, [2]=RL, [3]=RR
+    float    v_wheel_m_s[4];      // [0]=FL/L, [1]=FR/R, [2]=RL, [3]=RR
+    float    v_target_left_m_s;
+    float    v_target_right_m_s;
+    float    pwm_pct[4];          // [0]=FL/L, [1]=FR/R, [2]=RL, [3]=RR
     float    ax_raw_g, ay_raw_g, az_raw_g;
     float    gx_rad_s, gy_rad_s, gz_rad_s;
     float    imu_temp_c;
@@ -76,6 +76,7 @@ struct SysDiagPayload {
     float    slip_score;
     uint16_t us100_mm;
     int8_t   us100_temp_c;
+    uint8_t  ina_online_mask;     // Bitmask: bit0=FL, bit1=FR, bit2=RL, bit3=RR
     uint32_t imu_fifo_overflows;
     uint32_t i2c_error_count;
     uint32_t uart_tx_frames;
@@ -88,6 +89,14 @@ struct SysDiagPayload {
 };
 #pragma pack(pop)
 
+// Compile-time wire-format parity guards
+static_assert(sizeof(WindowPayload)  == 1288, "WindowPayload wire size mismatch");
+static_assert(sizeof(PosePayload)    == 40,   "PosePayload wire size mismatch");
+static_assert(sizeof(TofPayload)     == 203,  "TofPayload wire size mismatch");
+static_assert(sizeof(ClassPayload)   == 13,   "ClassPayload wire size mismatch");
+static_assert(sizeof(StatusPayload)  == 17,   "StatusPayload wire size mismatch");
+static_assert(sizeof(SysDiagPayload) == 196,  "SysDiagPayload wire size mismatch");
+
 struct ClassificationEvent {
     uint64_t timestamp_us{0};
     uint8_t  class_id{0};
@@ -97,7 +106,7 @@ struct ClassificationEvent {
     float    infer_time_ms{0.0f};
 };
 
-// Represents a modified 5cm x 5cm grid cell for live WebSocket dashboard streaming
+// Modified 5cm x 5cm grid cell for live WebSocket dashboard streaming
 struct CellDelta {
     uint16_t gx;
     uint16_t gy;

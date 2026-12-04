@@ -29,5 +29,6 @@ inline constexpr auto ultrasonic_tx     = cfg::kPinUs100Tx;
 inline constexpr auto ultrasonic_rx     = cfg::kPinUs100Rx;
 inline constexpr auto mode_switch_pin   = cfg::kPinModeSwitch;
 inline constexpr auto estop_button_pin  = cfg::kPinEstopButton;
+inline constexpr auto status_led_pin   = cfg::kPinStatusLed;
 
 } // namespace robot::pins

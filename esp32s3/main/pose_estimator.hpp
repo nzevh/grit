@@ -36,7 +36,8 @@ public:
                 float ax_g, float ay_g, float az_g,
                 float gx_rad_s, float gy_rad_s, float gz_rad_s,
                 float current_ema_a, float accel_rms_g,
-                PosePayload& out_pose, SlipCues& out_cues) {
+                PosePayload& out_pose, SlipCues& out_cues,
+                float four_wd_slip_diff_m_s = 0.0f) {
         const float safe_dt = std::clamp(dt_s, 0.001f, 0.050f);
 
         float acc_roll  = std::atan2(ay_g, az_g);
@@ -46,8 +47,9 @@ public:
 
         float v_linear   = 0.5f * (v_left + v_right);
         float omega_enc  = (v_right - v_left) / track_width_m_;
-        float yaw_resid  = std::fabs(gz_rad_s - omega_enc);
-        float cur_excess = std::max(0.0f, current_ema_a - (0.20f + 1.5f * std::fabs(v_linear)));
+        float yaw_resid  = std::fabs(gz_rad_s - omega_enc) + 1.5f * four_wd_slip_diff_m_s;
+        float cur_base   = (cfg::kDriveLayout == cfg::DriveLayout::FOUR_WD) ? 0.40f : 0.20f;
+        float cur_excess = std::max(0.0f, current_ema_a - (cur_base + 1.5f * std::fabs(v_linear)));
         float vib_excess = std::max(0.0f, accel_rms_g   - (0.05f + 0.8f * std::fabs(v_linear)));
 
         float slip = std::clamp(0.5f * yaw_resid + 0.3f * cur_excess + 0.2f * vib_excess, 0.0f, 1.0f);
