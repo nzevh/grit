@@ -7,19 +7,14 @@
 
 namespace robot {
 
-static const char* TAG = "ICM42688";
+static const char* TAG = "ICM42688_I2C0";
 
-// Static 32-bit aligned DMA buffers in internal SRAM
-static WORD_ALIGNED_ATTR DMA_ATTR uint8_t s_spi_tx_buf[1028];
-static WORD_ALIGNED_ATTR DMA_ATTR uint8_t s_spi_rx_buf[1028];
-static uint8_t s_raw_fifo_copy[1024];
-
-// Captured inside the GPIO ISR so task wake-up delay never skews sample timestamps
+static uint8_t s_raw_fifo_copy[512];
 static volatile uint64_t s_isr_timestamp_us = 0;
 
 static void IRAM_ATTR icm_gpio_isr_handler(void* arg) {
     s_isr_timestamp_us = static_cast<uint64_t>(esp_timer_get_time());
-    auto* task_handle = static_cast<TaskHandle_t>(arg);
+    TaskHandle_t task_handle = static_cast<TaskHandle_t>(arg);
     BaseType_t high_task_woken = pdFALSE;
     if (task_handle) {
         vTaskNotifyGiveFromISR(task_handle, &high_task_woken);
@@ -31,64 +26,53 @@ uint64_t Icm42688Spi::lastIrqTimestampUs() noexcept {
     return s_isr_timestamp_us;
 }
 
-esp_err_t Icm42688Spi::writeReg(uint8_t reg, uint8_t val) {
-    s_spi_tx_buf[0] = reg & 0x7F;
-    s_spi_tx_buf[1] = val;
-    spi_transaction_t t = {};
-    t.length    = 16;
-    t.tx_buffer = s_spi_tx_buf;
-    t.rx_buffer = s_spi_rx_buf;
-    return spi_device_transmit(spi_, &t);
+esp_err_t Icm42688Spi::writeReg(uint8_t reg_addr, uint8_t val) {
+    uint8_t buf[2] = {reg_addr, val};
+    return i2c_master_transmit(dev_handle_, buf, sizeof(buf), 15);
 }
 
 esp_err_t Icm42688Spi::readRegs(uint8_t start_reg, uint8_t* out, size_t len) {
-    if (len + 1 > sizeof(s_spi_tx_buf)) return ESP_ERR_INVALID_SIZE;
-    std::memset(s_spi_tx_buf, 0, len + 1);
-    s_spi_tx_buf[0] = start_reg | 0x80;
-    spi_transaction_t t = {};
-    t.length    = (len + 1) * 8;
-    t.tx_buffer = s_spi_tx_buf;
-    t.rx_buffer = s_spi_rx_buf;
-    esp_err_t err = spi_device_transmit(spi_, &t);
-    if (err == ESP_OK) {
-        std::memcpy(out, &s_spi_rx_buf[1], len);
-    }
-    return err;
+    return i2c_master_transmit_receive(dev_handle_, &start_reg, 1, out, len, 20);
 }
 
 void Icm42688Spi::flushFifo() {
-    // SIGNAL_PATH_RESET (0x4B): bit 1 = FIFO_FLUSH
-    writeReg(0x4B, 0x02);
+    writeReg(0x4B, 0x02); // SIGNAL_PATH_RESET: FIFO_FLUSH
 }
 
-esp_err_t Icm42688Spi::init(spi_host_device_t host, gpio_num_t mosi, gpio_num_t miso,
-                            gpio_num_t sclk, gpio_num_t cs, gpio_num_t int1_pin,
-                            TaskHandle_t notify_task) {
-    spi_bus_config_t buscfg = {};
-    buscfg.mosi_io_num     = mosi;
-    buscfg.miso_io_num     = miso;
-    buscfg.sclk_io_num     = sclk;
-    buscfg.quadwp_io_num   = -1;
-    buscfg.quadhd_io_num   = -1;
-    buscfg.max_transfer_sz = sizeof(s_spi_tx_buf);
+esp_err_t Icm42688Spi::initDedicatedI2c(i2c_port_num_t port, gpio_num_t sda, gpio_num_t scl,
+                                        uint8_t i2c_addr, uint32_t clk_hz,
+                                        gpio_num_t int1_pin, TaskHandle_t notify_task) {
+    i2c_master_bus_config_t bus_cfg = {};
+    bus_cfg.i2c_port          = port;
+    bus_cfg.sda_io_num        = sda;
+    bus_cfg.scl_io_num        = scl;
+    bus_cfg.clk_source        = I2C_CLK_SRC_DEFAULT;
+    bus_cfg.glitch_ignore_cnt = 7;
+    bus_cfg.flags.enable_internal_pullup = true;
 
-    ESP_ERROR_CHECK(spi_bus_initialize(host, &buscfg, SPI_DMA_CH_AUTO));
+    esp_err_t err = i2c_new_master_bus(&bus_cfg, &bus_handle_);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to create dedicated IMU I2C0 bus: %s", esp_err_to_name(err));
+        return err;
+    }
 
-    spi_device_interface_config_t devcfg = {};
-    devcfg.clock_speed_hz = 12 * 1000 * 1000;
-    devcfg.mode           = 3;
-    devcfg.spics_io_num   = cs;
-    devcfg.queue_size     = 1;
-    ESP_ERROR_CHECK(spi_bus_add_device(host, &devcfg, &spi_));
+    i2c_device_config_t dev_cfg = {};
+    dev_cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+    dev_cfg.device_address  = i2c_addr;
+    dev_cfg.scl_speed_hz    = clk_hz;
 
-    writeReg(0x76, 0x00); // Bank 0
-    writeReg(0x11, 0x01); // Soft reset
+    err = i2c_master_bus_add_device(bus_handle_, &dev_cfg, &dev_handle_);
+    if (err != ESP_OK) return err;
+
+    // Soft reset on Bank 0
+    writeReg(0x76, 0x00);
+    writeReg(0x11, 0x01);
     vTaskDelay(pdMS_TO_TICKS(10));
 
     uint8_t who_am_i = 0;
-    readRegs(0x75, &who_am_i, 1);
-    if (who_am_i != 0x47) {
-        ESP_LOGE(TAG, "WHO_AM_I mismatch: 0x%02X (expected 0x47)", who_am_i);
+    err = readRegs(0x75, &who_am_i, 1);
+    if (err != ESP_OK || who_am_i != 0x47) {
+        ESP_LOGE(TAG, "ICM-42688-P not found at I2C 0x%02X (WHO_AM_I=0x%02X, expected 0x47)", i2c_addr, who_am_i);
         healthy_.store(false, std::memory_order_relaxed);
         return ESP_ERR_NOT_FOUND;
     }
@@ -97,15 +81,17 @@ esp_err_t Icm42688Spi::init(spi_host_device_t host, gpio_num_t mosi, gpio_num_t 
     writeReg(0x50, 0x05); // ACCEL_CONFIG0: +/-16g, 2 kHz ODR
     writeReg(0x52, 0x11); // GYRO_ACCEL_CONFIG0: ~500 Hz anti-alias filter
 
-    writeReg(0x16, 0x40); // FIFO_CONFIG: Stream mode
-    writeReg(0x5F, 0x07); // FIFO_CONFIG1: Accel + Gyro + Temp enabled (16-byte Packet 3)
-    writeReg(0x60, 128);  // FIFO_CONFIG2: Watermark = 128 bytes (8 packets = 4 ms)
+    // FIFO_CONFIG: Stream mode, 16-byte Packet 3 (Accel + Gyro + Temp), Watermark = 64 bytes (4 packets = 2 ms)
+    writeReg(0x16, 0x40);
+    writeReg(0x5F, 0x07);
+    writeReg(0x60, 64);
     writeReg(0x61, 0x00);
 
-    writeReg(0x14, 0x03); // INT_CONFIG: INT1 active high, push-pull, pulsed
+    // INT1 on GPIO 4: active high, push-pull, pulsed; enable FIFO_THS_INT1
+    writeReg(0x14, 0x03);
     writeReg(0x63, 0x00);
     writeReg(0x64, 0x00);
-    writeReg(0x65, 0x04); // INT_SOURCE0: FIFO_THS_INT1_EN
+    writeReg(0x65, 0x04);
 
     flushFifo();
     writeReg(0x4E, 0x0F); // PWR_MGMT0: Gyro + Accel Low-Noise Mode
@@ -117,11 +103,13 @@ esp_err_t Icm42688Spi::init(spi_host_device_t host, gpio_num_t mosi, gpio_num_t 
     io_conf.mode         = GPIO_MODE_INPUT;
     io_conf.pull_down_en = GPIO_PULLDOWN_ENABLE;
     ESP_ERROR_CHECK(gpio_config(&io_conf));
-    gpio_install_isr_service(0);
+    (void)gpio_install_isr_service(0);
     ESP_ERROR_CHECK(gpio_isr_handler_add(int1_pin, icm_gpio_isr_handler, notify_task));
 
     healthy_.store(true, std::memory_order_relaxed);
-    ESP_LOGI(TAG, "ICM-42688-P initialized on SPI2 DMA @ 2 kHz");
+    ESP_LOGI(TAG, "ICM-42688-P (0x%02X) initialized on dedicated I2C0 (SDA=%d, SCL=%d, INT=%d) @ %lu Hz",
+             i2c_addr, static_cast<int>(sda), static_cast<int>(scl), static_cast<int>(int1_pin),
+             static_cast<unsigned long>(clk_hz));
     return ESP_OK;
 }
 
@@ -133,8 +121,7 @@ esp_err_t Icm42688Spi::drainFifoToRingBuffer(ImuRingBuffer<2048>& ring_buf) {
     uint8_t int_status = 0;
     if (readRegs(0x2D, &int_status, 1) != ESP_OK) return ESP_FAIL;
 
-    // If FIFO_FULL_INT (bit 1) triggered, flush immediately to restore 16-byte packet alignment
-    if (int_status & 0x02) {
+    if (int_status & 0x02) { // FIFO_FULL_INT
         fifo_overflows_.fetch_add(1, std::memory_order_relaxed);
         flushFifo();
         return ESP_OK;
@@ -145,7 +132,7 @@ esp_err_t Icm42688Spi::drainFifoToRingBuffer(ImuRingBuffer<2048>& ring_buf) {
     uint16_t fifo_bytes  = static_cast<uint16_t>((count_buf[0] << 8) | count_buf[1]);
     uint16_t num_packets = fifo_bytes / 16;
     if (num_packets == 0) return ESP_OK;
-    if (num_packets > 64) num_packets = 64;
+    if (num_packets > 16) num_packets = 16;
 
     esp_err_t err = readRegs(0x30, s_raw_fifo_copy, num_packets * 16);
     if (err != ESP_OK) return err;
@@ -155,7 +142,6 @@ esp_err_t Icm42688Spi::drainFifoToRingBuffer(ImuRingBuffer<2048>& ring_buf) {
 
     for (uint16_t i = 0; i < num_packets; ++i) {
         const uint8_t* pkt = &s_raw_fifo_copy[i * 16];
-        // Validate Packet 3 header: bits 6 (ACCEL) and 5 (GYRO) must be 1, bit 7 (HEADER_MSG) must be 0
         if ((pkt[0] & 0xE0) != 0x60) {
             fifo_overflows_.fetch_add(1, std::memory_order_relaxed);
             flushFifo();
@@ -170,7 +156,6 @@ esp_err_t Icm42688Spi::drainFifoToRingBuffer(ImuRingBuffer<2048>& ring_buf) {
         int16_t gz = static_cast<int16_t>((pkt[11] << 8) | pkt[12]);
         int8_t  t_raw = static_cast<int8_t>(pkt[13]);
 
-        // Skip invalid sensor data marker (-32768)
         if (ax == -32768 || gx == -32768) continue;
 
         uint64_t sample_ts = irq_timestamp_us - static_cast<uint64_t>((num_packets - 1 - i) * 500);

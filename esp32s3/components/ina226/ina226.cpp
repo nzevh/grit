@@ -14,7 +14,7 @@ esp_err_t Ina226::writeReg16(uint8_t reg, uint16_t val) {
 
 esp_err_t Ina226::readReg16(uint8_t reg, uint16_t& val) {
     uint8_t rx[2] = {0, 0};
-    esp_err_t err = i2c_master_transmit_receive(dev_, ®, 1, rx, 2, 20);
+    esp_err_t err = i2c_master_transmit_receive(dev_, &reg, 1, rx, 2, 20);
     if (err == ESP_OK) {
         val = static_cast<uint16_t>((rx[0] << 8) | rx[1]);
     }
