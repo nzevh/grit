@@ -29,7 +29,7 @@ def main():
         raise RuntimeError("rknn.config failed")
 
     print(f"--> 2. Loading ONNX model: {args.onnx}")
-    ret = rknn.load_onnx(model=args.onnx, inputs=["input"], input_size_list=[[1, 5, 1, 256]])
+    ret = rknn.load_onnx(model=args.onnx, inputs=["input"], input_size_list=[[1, 6, 1, 256]])
     if ret != 0:
         raise RuntimeError("rknn.load_onnx failed")
 

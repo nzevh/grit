@@ -126,21 +126,8 @@ public:
             std::span<const uint8_t>(tx_raw_buf_, total_raw),
             std::span<uint8_t>(tx_enc_buf_, sizeof(tx_enc_buf_)));
         if (enc_len == 0) return false;
-
-        if (type == MsgType::WINDOW && payload_len >= sizeof(uint64_t)) {
-            uint64_t win_ts = 0;
-            std::memcpy(&win_ts, payload, sizeof(uint64_t));
-            win_tx_table_[win_tx_idx_ & 7] = {win_ts, static_cast<uint64_t>(esp_timer_get_time())};
-            win_tx_idx_++;
-        }
-
-        int written = uart_write_bytes(cfg::kLuckfoxUartPort, tx_enc_buf_, enc_len);
-        if (written == static_cast<int>(enc_len)) {
-            tx_frames_++;
-            return true;
-        }
-        return false;
-    }
+        return uart_write_bytes(cfg::kLuckfoxUartPort, tx_enc_buf_, enc_len) == static_cast<int>(enc_len);
+    }    
 
     bool pollClassResult(ClassPayload& out_class, uint32_t& out_true_link_rtt_us) {
         uint8_t byte = 0;
@@ -205,6 +192,9 @@ private:
     uint32_t tx_frames_{0};
     uint32_t rx_class_count_{0};
     uint32_t dropped_frames_{0};
+
+    uint8_t tx_raw_buf_[1600]{};
+    uint8_t tx_enc_buf_[1640]{};
 };
 
 } // namespace robot

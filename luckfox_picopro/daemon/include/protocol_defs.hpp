@@ -17,7 +17,7 @@ enum class MsgType : uint8_t {
 #pragma pack(push, 1)
 struct WindowPayload {
     uint64_t timestamp_us;
-    int8_t   data[5][256]; // [0]=ax_hp, [1]=ay_hp, [2]=az_hp, [3]=speed, [4]=current_ema
+    int8_t   data[6][256]; // [0]=ax_hp, [1]=ay_hp, [2]=az_hp, [3]=speed, [4]=current_ema, [5]=abs_omega_z
 };
 
 struct PosePayload {
@@ -90,7 +90,7 @@ struct SysDiagPayload {
 #pragma pack(pop)
 
 // Compile-time wire-format parity guards
-static_assert(sizeof(WindowPayload)  == 1288, "WindowPayload wire size mismatch");
+static_assert(sizeof(WindowPayload)  == 1544, "WindowPayload wire size mismatch (6x256 + 8B ts)");
 static_assert(sizeof(PosePayload)    == 40,   "PosePayload wire size mismatch");
 static_assert(sizeof(TofPayload)     == 203,  "TofPayload wire size mismatch");
 static_assert(sizeof(ClassPayload)   == 13,   "ClassPayload wire size mismatch");

@@ -1,104 +1,293 @@
 #!/usr/bin/env python3
 """
-Project NEUMA - Bidirectional WebSocket <-> ESP32-S3 (UDP 9999) & Luckfox Pico Pro (UDP 9998) Bridge
-Unpacks SysDiagPayload (0x06), PosePayload (0x02), TofPayload (0x03), and Luckfox RNDIS JSON packets.
+Project NEUMA — Dual-Board WebSocket Bridge & Steering-Aware Mode 1 .NPZ Recorder.
+  - Listens on ESP32-S3 Wi-Fi UDP :9999 (POSE, TOF, SYS_DIAG 196B, IMU_RAW 412B)
+  - Listens on Luckfox Pico Pro RNDIS UDP :9998 (10 Hz JSON + 5 cm voxel deltas)
+  - Serves WebSocket on ws://0.0.0.0:8765 (Laptop & Phone Browser Mission Control)
+  - Drives ESP32-S3 at a steady 20 Hz (< 300 ms command watchdog) and saves .npz runs
 """
 
 import asyncio
+import datetime
 import json
+import os
 import socket
 import struct
+import time
+from pathlib import Path
+
+import numpy as np
 import websockets
 
-ESP32_IP       = "192.168.4.1"
-ESP32_UDP_PORT = 9999
-LUCKFOX_PORT   = 9998
-WS_PORT        = 8765
+ESP32_IP     = "192.168.4.1"
+ESP32_PORT   = 9999
+LUCKFOX_PORT = 9998
+WS_HOST      = "0.0.0.0"
+WS_PORT      = 8765
+TRACK_B_M    = 0.172
+DATASET_ROOT = Path(__file__).resolve().parent / "dataset_npz"
 
-SYS_DIAG_FMT = "<QBBBBf4fff4i4fff4f3f3fff3f4fHbB9I"
-SYS_DIAG_LEN = struct.calcsize(SYS_DIAG_FMT)  # Exactly 196 bytes
+# Set True if esp32s3/main/wifi_udp_telemetry.hpp has 13-byte LaptopCmdPacket (+mode_cmd, +clear_estop)
+USE_EXTENDED_13B_CMD = True
 
-connected_clients = set()
+# Wire message IDs (synchronized with protocol_defs.hpp & luckfox_link.hpp)
+MSG_POSE     = 0x02  # 40 B
+MSG_TOF      = 0x03  # 203 B
+MSG_SYS_DIAG = 0x06  # 196 B (2WD/4WD ZK-BM1 + 4x R002 INA226)
+MSG_IMU_RAW  = 0x07  # 412 B (32 x int16 triaxial accel + gyro @ 2 kHz)
 
+ACCEL_SCALE_G     = 16.0 / 32768.0
+GYRO_SCALE_RAD_S  = (2000.0 / 32768.0) * (np.pi / 180.0)
 
-def build_laptop_cmd(logging_state: int, surface_id: int, v_left: float, v_right: float) -> bytes:
-    return struct.pack("<BBBff", 0xA5, logging_state, surface_id, v_left, v_right)
+STRUCT_POSE     = struct.Struct("<Q8f")
+STRUCT_TOF      = struct.Struct("<Q64H64BHb")
+STRUCT_SYS_DIAG = struct.Struct("<QBBBBf4fff4i4fff4f3f3fff3f4fHbB9I")
+STRUCT_IMU_HDR  = struct.Struct("<QHBBffff")   # 28 B header + 32*12 B = 412 B
+STRUCT_IMU_SMP  = struct.Struct("<6h")
 
-
-async def ws_handler(websocket):
-    connected_clients.add(websocket)
-    print(f"[WS] Dashboard client connected ({len(connected_clients)} active)")
-    sock_tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock_tx.setblocking(False)
-    try:
-        async for message in websocket:
-            cmd = json.loads(message)
-            if cmd.get("type") == "rover_control":
-                pkt = build_laptop_cmd(
-                    int(cmd.get("run_state", 1)),
-                    int(cmd.get("surface_id", 0)),
-                    float(cmd.get("v_left", 0.0)),
-                    float(cmd.get("v_right", 0.0)),
-                )
-                try:
-                    sock_tx.sendto(pkt, (cmd.get("esp_ip", ESP32_IP), ESP32_UDP_PORT))
-                except OSError:
-                    pass
-    finally:
-        connected_clients.discard(websocket)
-        sock_tx.close()
+assert STRUCT_POSE.size     == 40
+assert STRUCT_TOF.size      == 203
+assert STRUCT_SYS_DIAG.size == 196
+assert STRUCT_IMU_HDR.size + 32 * STRUCT_IMU_SMP.size == 412
 
 
-async def udp_listener_loop():
-    sock_esp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock_esp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock_esp.bind(("0.0.0.0", ESP32_UDP_PORT))
-    sock_esp.setblocking(False)
+def crc16_ccitt(data: bytes) -> int:
+    crc = 0xFFFF
+    for b in data:
+        crc ^= (b << 8)
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if (crc & 0x8000) else (crc << 1) & 0xFFFF
+    return crc
 
-    sock_lf = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock_lf.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock_lf.bind(("0.0.0.0", LUCKFOX_PORT))
-    sock_lf.setblocking(False)
 
-    print(f"[BRIDGE] Listening on UDP :{ESP32_UDP_PORT} (ESP32-S3) and UDP :{LUCKFOX_PORT} (Luckfox RNDIS)")
+class SteeringAwareRecorder:
+    """Buffers 2 kHz Mode 1 IMU_RAW + steering commands and exports anti-leakage .npz runs."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.active        = False
+        self.paused        = False
+        self.surface       = "tile"
+        self.surface_id    = 0
+        self.location      = "locA"
+        self.target_speed  = 0.35
+        self.duration_s    = 120
+        self.t_start       = 0.0
+        self.steer_samples = 0
+
+        self.ts_us         = []
+        self.ax_g          = []
+        self.ay_g          = []
+        self.az_g          = []
+        self.gx_rad_s      = []
+        self.gy_rad_s      = []
+        self.gz_rad_s      = []
+        self.v_left        = []
+        self.v_right       = []
+        self.current_ema   = []
+        self.batt_v        = []
+        self.cmd_v_left    = []
+        self.cmd_v_right   = []
+        self.cmd_omega     = []
+        self.is_turning    = []
+
+    def start(self, surface: str, surface_id: int, location: str, target_speed: float, duration_s: int):
+        self.reset()
+        self.active       = True
+        self.surface      = surface
+        self.surface_id   = surface_id
+        self.location     = location
+        self.target_speed = float(target_speed)
+        self.duration_s   = int(duration_s)
+        self.t_start      = time.monotonic()
+
+    def append_imu_batch(self, payload: bytes, cmd_vl: float, cmd_vr: float, run_state: int):
+        # Only record when actively running (run_state == 1) and not paused
+        if not self.active or self.paused or run_state != 1:
+            return
+        ts0, dt_us, count, _surf_id, vl, vr, cur_ema, batt = STRUCT_IMU_HDR.unpack_from(payload, 0)
+        count = min(count, 32)
+        cmd_w = (cmd_vr - cmd_vl) / TRACK_B_M
+
+        offset = STRUCT_IMU_HDR.size
+        for i in range(count):
+            ax_i, ay_i, az_i, gx_i, gy_i, gz_i = STRUCT_IMU_SMP.unpack_from(payload, offset)
+            offset += STRUCT_IMU_SMP.size
+
+            gz = gz_i * GYRO_SCALE_RAD_S
+            turning = 1 if (abs(gz) > 0.25 or abs(cmd_vr - cmd_vl) > 0.04) else 0
+            self.steer_samples += turning
+
+            self.ts_us.append(ts0 + i * dt_us)
+            self.ax_g.append(ax_i * ACCEL_SCALE_G)
+            self.ay_g.append(ay_i * ACCEL_SCALE_G)
+            self.az_g.append(az_i * ACCEL_SCALE_G)
+            self.gx_rad_s.append(gx_i * GYRO_SCALE_RAD_S)
+            self.gy_rad_s.append(gy_i * GYRO_SCALE_RAD_S)
+            self.gz_rad_s.append(gz)
+            self.v_left.append(vl)
+            self.v_right.append(vr)
+            self.current_ema.append(cur_ema)
+            self.batt_v.append(batt)
+            self.cmd_v_left.append(cmd_vl)
+            self.cmd_v_right.append(cmd_vr)
+            self.cmd_omega.append(cmd_w)
+            self.is_turning.append(turning)
+
+    def status_dict(self) -> dict:
+        n = len(self.ts_us)
+        return {
+            "type": "rec_status",
+            "recording": self.active,
+            "raw_samples": n,
+            "steer_pct": round(100.0 * self.steer_samples / n, 1) if n > 0 else 0.0,
+            "elapsed_s": round(time.monotonic() - self.t_start, 1) if self.active else 0.0,
+        }
+
+    def stop_and_save(self) -> dict:
+        n = len(self.ts_us)
+        steer_pct = round(100.0 * self.steer_samples / n, 1) if n > 0 else 0.0
+        self.active = False
+
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        spd_tag = f"{self.target_speed:.2f}".replace(".", "")
+        out_dir = DATASET_ROOT / self.location / self.surface
+        out_dir.mkdir(parents=True, exist_ok=True)
+        fname = f"{self.surface}_{self.location}_v{spd_tag}_{stamp}.npz"
+        fpath = out_dir / fname
+
+        np.savez_compressed(
+            fpath,
+            surface=np.array(self.surface),
+            surface_id=np.int32(self.surface_id),
+            location=np.array(self.location),
+            run_id=np.array(fname.replace(".npz", "")),
+            target_speed_m_s=np.float32(self.target_speed),
+            sample_rate_hz=np.int32(2000),
+            timestamp_us=np.asarray(self.ts_us, dtype=np.uint64),
+            ax_g=np.asarray(self.ax_g, dtype=np.float32),
+            ay_g=np.asarray(self.ay_g, dtype=np.float32),
+            az_g=np.asarray(self.az_g, dtype=np.float32),
+            gx_rad_s=np.asarray(self.gx_rad_s, dtype=np.float32),
+            gy_rad_s=np.asarray(self.gy_rad_s, dtype=np.float32),
+            gz_rad_s=np.asarray(self.gz_rad_s, dtype=np.float32),
+            v_left_m_s=np.asarray(self.v_left, dtype=np.float32),
+            v_right_m_s=np.asarray(self.v_right, dtype=np.float32),
+            current_ema_a=np.asarray(self.current_ema, dtype=np.float32),
+            batt_volts=np.asarray(self.batt_v, dtype=np.float32),
+            cmd_v_left_m_s=np.asarray(self.cmd_v_left, dtype=np.float32),
+            cmd_v_right_m_s=np.asarray(self.cmd_v_right, dtype=np.float32),
+            cmd_omega_rad_s=np.asarray(self.cmd_omega, dtype=np.float32),
+            is_turning=np.asarray(self.is_turning, dtype=np.uint8),
+        )
+        print(f"[REC] Saved {fpath} ({n} samples @ 2 kHz, {steer_pct}% steering)")
+        return {"type": "rec_saved", "filename": str(fpath.relative_to(DATASET_ROOT)), "raw_samples": n, "steer_pct": steer_pct}
+
+
+CLIENTS = set()
+RECORDER = SteeringAwareRecorder()
+CMD_STATE = {
+    "logging_state": 2,   # Start PAUSED for safety
+    "surface_id": 0,
+    "v_left": 0.0,
+    "v_right": 0.0,
+    "mode_cmd": 0xFF,
+    "clear_estop": 0,
+}
+
+esp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+esp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+esp_sock.bind(("0.0.0.0", ESP32_PORT))
+esp_sock.setblocking(False)
+
+lf_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+lf_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+lf_sock.bind(("0.0.0.0", LUCKFOX_PORT))
+lf_sock.setblocking(False)
+
+
+async def broadcast(payload_dict: dict):
+    if not CLIENTS:
+        return
+    msg = json.dumps(payload_dict)
+    dead = set()
+    for ws in list(CLIENTS):
+        try:
+            await ws.send(msg)
+        except Exception:
+            dead.add(ws)
+    CLIENTS.difference_update(dead)
+
+
+async def esp32_cmd_heartbeat_loop():
+    """Sends LaptopCmdPacket at 20 Hz (50 ms) to satisfy the ESP32-S3 300 ms watchdog."""
     while True:
-        # 1. Poll Luckfox Pico Pro RNDIS JSON stream
-        while True:
+        await asyncio.sleep(0.05)
+        # Auto-stop motors if no browser is connected
+        if not CLIENTS:
+            vl, vr, st = 0.0, 0.0, 2
+        else:
+            st = CMD_STATE["logging_state"]
+            vl = CMD_STATE["v_left"]  if st == 1 else 0.0
+            vr = CMD_STATE["v_right"] if st == 1 else 0.0
+
+        # Auto-complete timed Mode 1 recordings
+        if RECORDER.active and RECORDER.duration_s > 0:
+            if (time.monotonic() - RECORDER.t_start) >= RECORDER.duration_s:
+                CMD_STATE["logging_state"] = 2
+                CMD_STATE["v_left"] = 0.0
+                CMD_STATE["v_right"] = 0.0
+                saved = RECORDER.stop_and_save()
+                await broadcast(saved)
+
+        clear_flag = CMD_STATE["clear_estop"]
+        CMD_STATE["clear_estop"] = 0
+
+        if USE_EXTENDED_13B_CMD:
+            pkt = struct.pack("<BBBffBB", 0xA5, st, CMD_STATE["surface_id"], vl, vr, CMD_STATE["mode_cmd"], clear_flag)
+        else:
+            pkt = struct.pack("<BBBff", 0xA5, st, CMD_STATE["surface_id"], vl, vr)
+
+        try:
+            esp_sock.sendto(pkt, (ESP32_IP, ESP32_PORT))
+        except OSError:
+            pass
+
+
+async def udp_rx_loop():
+    """Reads ESP32-S3 binary UDP (:9999) and Luckfox RNDIS JSON (:9998)."""
+    last_rec_push = 0.0
+    while True:
+        # 1. Drain ESP32-S3 UDP packets
+        for _ in range(32):
             try:
-                data, _ = sock_lf.recvfrom(8192)
-                if connected_clients and data.startswith(b"{"):
-                    websockets.broadcast(connected_clients, data.decode("utf-8", errors="ignore"))
+                data, _ = esp_sock.recvfrom(2048)
             except BlockingIOError:
                 break
-
-        # 2. Poll ESP32-S3 Binary UDP frames
-        while True:
-            try:
-                data, _ = sock_esp.recvfrom(2048)
-            except BlockingIOError:
-                break
-
-            if not connected_clients or len(data) < 7 or data[0] != 0x5A:
+            if len(data) < 7 or data[0] != 0x5A:
+                continue
+            rx_crc = struct.unpack_from("<H", data, len(data) - 2)[0]
+            if rx_crc != crc16_ccitt(data[:-2]):
                 continue
 
             msg_type = data[1]
-            surf_id  = data[2]
-            seq      = struct.unpack_from("<H", data, 3)[0]
             payload  = data[5:-2]
 
-            if msg_type == 0x02 and len(payload) == 40:
-                ts, x, y, z, yaw, pitch, roll, spd, slip = struct.unpack("<Qffffffff", payload)
-                websockets.broadcast(connected_clients, json.dumps({
-                    "type": "esp32_pose", "seq": seq, "surf_id": surf_id, "ts_us": ts,
-                    "x": x, "y": y, "z": z, "yaw": yaw, "pitch": pitch, "roll": roll,
-                    "speed": spd, "slip": slip
-                }))
-
-            elif msg_type == 0x06 and len(payload) == SYS_DIAG_LEN:
-                v = struct.unpack(SYS_DIAG_FMT, payload)
-                websockets.broadcast(connected_clients, json.dumps({
+            if msg_type == MSG_IMU_RAW and len(payload) == 412:
+                RECORDER.append_imu_batch(payload, CMD_STATE["v_left"], CMD_STATE["v_right"], CMD_STATE["logging_state"])
+            elif msg_type == MSG_POSE and len(payload) == 40:
+                ts, x, y, z, yaw, pitch, roll, spd, slip = STRUCT_POSE.unpack(payload)
+                await broadcast({"type": "esp32_pose", "x": x, "y": y, "z": z, "yaw": yaw, "pitch": pitch, "roll": roll, "speed": spd, "slip": slip})
+            elif msg_type == MSG_TOF and len(payload) == 203:
+                vals = STRUCT_TOF.unpack(payload)
+                await broadcast({"type": "esp32_tof", "dist_mm": list(vals[1:65]), "status": list(vals[65:129]), "us100_mm": vals[129], "us100_temp": vals[130]})
+            elif msg_type == MSG_SYS_DIAG and len(payload) == 196:
+                v = STRUCT_SYS_DIAG.unpack(payload)
+                await broadcast({
                     "type": "esp32_sys_diag",
-                    "ts_us": v[0], "mode2": v[1], "run_state": v[2], "surf_id": v[3], "num_wheels": v[4],
+                    "mode2": v[1], "run_state": v[2], "surf_id": v[3], "num_wheels": v[4],
                     "batt_v": v[5], "ina_amps": list(v[6:10]), "cur_ema": v[10], "power_w": v[11],
                     "pcnt": list(v[12:16]), "v_wheels": list(v[16:20]),
                     "v_tgt_l": v[20], "v_tgt_r": v[21], "pwm": list(v[22:26]),
@@ -106,17 +295,70 @@ async def udp_listener_loop():
                     "imu_temp": v[32], "rms_g": v[33], "mx": v[34], "my": v[35], "mz": v[36],
                     "cue_yaw": v[37], "cue_cur": v[38], "cue_vib": v[39], "slip": v[40],
                     "us100_mm": v[41], "us100_temp": v[42], "ina_mask": v[43],
-                    "imu_ovf": v[44], "i2c_err": v[45], "uart_tx": v[46], "uart_drops": v[47],
-                    "udp_tx": v[48], "udp_drops": v[49], "rtt_us": v[50], "sram_b": v[51], "psram_b": v[52]
-                }))
+                    "imu_ovf": v[44], "i2c_err": v[45], "rtt_us": v[50], "sram_b": v[51], "psram_b": v[52],
+                })
 
-        await asyncio.sleep(0.004)
+        # 2. Drain Luckfox Pico Pro RNDIS JSON packets
+        for _ in range(8):
+            try:
+                raw, _ = lf_sock.recvfrom(8192)
+                await broadcast(json.loads(raw.decode("utf-8")))
+            except BlockingIOError:
+                break
+            except Exception:
+                pass
+
+        # 3. Push recorder status at 4 Hz
+        now = time.monotonic()
+        if RECORDER.active and (now - last_rec_push) >= 0.25:
+            last_rec_push = now
+            await broadcast(RECORDER.status_dict())
+
+        await asyncio.sleep(0.005)
+
+
+async def ws_handler(websocket):
+    CLIENTS.add(websocket)
+    print(f"[WS] Client connected ({len(CLIENTS)} active)")
+    try:
+        async for raw in websocket:
+            msg = json.loads(raw)
+            t = msg.get("type")
+            if t == "cmd":
+                CMD_STATE["logging_state"] = int(msg.get("logging_state", 2))
+                CMD_STATE["surface_id"]    = int(msg.get("surface_id", 0))
+                CMD_STATE["v_left"]        = float(msg.get("v_left", 0.0))
+                CMD_STATE["v_right"]       = float(msg.get("v_right", 0.0))
+                CMD_STATE["mode_cmd"]      = int(msg.get("mode_cmd", 0xFF))
+                if int(msg.get("clear_estop", 0)) == 0x5A:
+                    CMD_STATE["clear_estop"] = 0x5A
+            elif t == "rec_start":
+                RECORDER.start(
+                    surface=msg.get("surface", "tile"),
+                    surface_id=int(msg.get("surface_id", 0)),
+                    location=msg.get("location", "locA"),
+                    target_speed=float(msg.get("target_speed", 0.35)),
+                    duration_s=int(msg.get("duration_s", 120)),
+                )
+                CMD_STATE["mode_cmd"]   = 0  # Ensure Mode 1
+                CMD_STATE["surface_id"] = RECORDER.surface_id
+                await broadcast(RECORDER.status_dict())
+            elif t == "rec_pause":
+                RECORDER.paused = True
+                await broadcast(RECORDER.status_dict())
+            elif t == "rec_stop_save":
+                saved = RECORDER.stop_and_save()
+                await broadcast(saved)
+    finally:
+        CLIENTS.discard(websocket)
+        print(f"[WS] Client disconnected ({len(CLIENTS)} active)")
 
 
 async def main():
-    print(f"=== Project NEUMA WebSocket Bridge Active on ws://localhost:{WS_PORT} ===")
-    async with websockets.serve(ws_handler, "0.0.0.0", WS_PORT):
-        await udp_listener_loop()
+    print(f"[NEUMA BRIDGE] WS ws://{WS_HOST}:{WS_PORT} | ESP32 UDP :{ESP32_PORT} | Luckfox UDP :{LUCKFOX_PORT}")
+    print(f"[NEUMA BRIDGE] Saving Mode 1 .npz datasets under: {DATASET_ROOT}")
+    async with websockets.serve(ws_handler, WS_HOST, WS_PORT):
+        await asyncio.gather(esp32_cmd_heartbeat_loop(), udp_rx_loop())
 
 
 if __name__ == "__main__":

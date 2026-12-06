@@ -167,6 +167,7 @@ static void run_self_test(NpuEngine& npu, TerrainMapper& mapper, const std::stri
                 win.data[2][i] = amp;
                 win.data[3][i] = 15;
                 win.data[4][i] = 10;
+                win.data[5][i] = 4;   // |omega_z| steering rate
             }
             ClassificationEvent ev{};
             if (npu.infer(win, ev)) {
@@ -403,9 +404,11 @@ int main(int argc, char** argv) {
     // Thread 1: High-Speed UART COBS Receiver (SCHED_FIFO Priority 85)
     set_realtime_fifo_priority(85, "UartLinkThread");
 
-    uint8_t rx_frame[1600];
+    uint8_t rx_frame[1800];
     size_t  rx_len = 0;
     uint8_t read_chunk[512];
+
+    
 
     while (g_running.load()) {
         if (uart_fd >= 0) {
@@ -414,8 +417,9 @@ int main(int argc, char** argv) {
                 uint8_t b = read_chunk[i];
                 if (b == 0x00) {
                     if (rx_len >= 5) {
-                        uint8_t decoded[1500];
-                        size_t dec_len = CobsCodec::decode(rx_frame, rx_len, decoded, sizeof(decoded));
+                        uint8_t decoded[1700];
+                        size_t dec_len = CobsCodec::decode(rx_frame, rx_len, decoded, sizeof(decoded)); 
+
                         if (dec_len >= 5) {
                             uint16_t rx_crc = 0;
                             std::memcpy(&rx_crc, &decoded[dec_len - 2], 2);

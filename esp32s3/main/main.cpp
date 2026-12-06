@@ -256,10 +256,14 @@ static void dsp_task(void* arg) {
             if (hop_idx == 128) {
                 hop_idx = 0;
                 float rms = 0.0f;
-                if (g_dsp.processHop(s_dsp_hop,
-                                     g_latest_speed_m_s.load(std::memory_order_relaxed),
-                                     g_latest_current_ema_a.load(std::memory_order_relaxed),
-                                     s_dsp_win_pkt, rms)) {
+                float sum_abs_gz = 0.0f;
+                const float gz_bias = g_calib.gyro_bias_rad_s[2];
+                for (int i = 0; i < 128; ++i) {
+                    sum_abs_gz += std::fabs(hop[i].gz_rad_s - gz_bias);
+                }
+                const float mean_abs_gz_rad_s = sum_abs_gz * (1.0f / 128.0f);
+
+                if (g_dsp.processHop(hop, mean_speed, current_ema, mean_abs_gz_rad_s, win, accel_rms)) {
                     g_latest_accel_rms.store(rms, std::memory_order_relaxed);
                     if (uxQueueSpacesAvailable(g_window_queue) == 0) {
                         WindowPayload drop_win;
