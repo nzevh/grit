@@ -25,14 +25,16 @@ struct GridCell {
     uint8_t flags{0};
 };
 
+// Geometry defaults calibrated for 4W2D MG310 trolley with 48 mm tires
+// (Verify tof_mount_x/z and track_width_m with a ruler on your assembled chassis)
 struct MapperConfig {
-    float tof_mount_x_m     = 0.085f;
+    float tof_mount_x_m     = 0.080f;  // Horizontal offset from chassis center to VL53L8CX lens (m)
     float tof_mount_y_m     = 0.000f;
-    float tof_mount_z_m     = 0.140f;
+    float tof_mount_z_m     = 0.115f;  // Vertical height from floor to VL53L8CX lens on 48 mm tires (m)
     float tof_tilt_down_deg = 35.0f;
     float tof_max_range_m   = 2.20f;
     float flat_floor_var_m2 = 0.0004f; // r0 = (2 cm)^2 from flat-floor test
-    float track_width_m     = 0.1720f;
+    float track_width_m     = 0.1450f; // Match ESP32-S3 cfg::kTrackWidthM (center-to-center of 48 mm tires)
     float step_thresh_m     = 0.025f;
     float min_class_conf    = 0.55f;
 };

@@ -1,15 +1,19 @@
 #pragma once
 #include <cstdio>
+#include <cstdint>
 #include "esp_spiffs.h"
 #include "esp_log.h"
 
 namespace robot {
 
+inline constexpr uint32_t kCalibSchemaMagic = 0x4E455502UL; // Bumped for 48mm MG310 4W2D
+
 struct CalibrationData {
-    float gyro_bias_rad_s[3]{0.0f, 0.0f, 0.0f};
-    float mag_offset_ut[3]{0.0f, 0.0f, 0.0f};
-    float wheel_diameter_m{0.0650f};
-    float track_width_m{0.1720f};
+    uint32_t magic{kCalibSchemaMagic};
+    float    gyro_bias_rad_s[3]{0.0f, 0.0f, 0.0f};
+    float    mag_offset_ut[3]{0.0f, 0.0f, 0.0f};
+    float    wheel_diameter_m{0.0480f}; // 48 mm MG310 tires
+    float    track_width_m{0.1450f};    // 4W2D trolley track width
 };
 
 class StorageManager {
@@ -24,9 +28,11 @@ public:
     }
 
     static bool saveCalibration(const CalibrationData& data) {
+        CalibrationData out = data;
+        out.magic = kCalibSchemaMagic;
         FILE* f = fopen("/spiffs/calib.bin", "wb");
         if (!f) return false;
-        size_t written = fwrite(&data, sizeof(CalibrationData), 1, f);
+        size_t written = fwrite(&out, sizeof(CalibrationData), 1, f);
         fclose(f);
         return written == 1;
     }
@@ -34,9 +40,14 @@ public:
     static bool loadCalibration(CalibrationData& data) {
         FILE* f = fopen("/spiffs/calib.bin", "rb");
         if (!f) return false;
-        size_t read = fread(&data, sizeof(CalibrationData), 1, f);
+        CalibrationData tmp{};
+        size_t read = fread(&tmp, sizeof(CalibrationData), 1, f);
         fclose(f);
-        return read == 1;
+        if (read != 1 || tmp.magic != kCalibSchemaMagic) {
+            return false; // Reject stale 65 mm calibration blob; use fresh 48 mm defaults
+        }
+        data = tmp;
+        return true;
     }
 };
 

@@ -136,7 +136,9 @@ void ZkBm1Drive::setWheelSpeedTargets(const std::array<float, 4>& wheel_targets_
 void ZkBm1Drive::writeZkBm1Channel(size_t hw_motor_idx, float duty_norm) {
     if (!initialized_ || hw_motor_idx >= kHwPwmMotorCount) return;
 
-    const float signed_duty = std::clamp(duty_norm * cfg::kMotorSign[hw_motor_idx], -1.0f, 1.0f);
+    const float signed_duty = std::clamp(duty_norm * cfg::kMotorSign[hw_motor_idx],
+                                     -cfg::kMaxMotorDuty, cfg::kMaxMotorDuty);
+
     last_duty_[hw_motor_idx] = signed_duty;
 
     const auto ch_fwd = static_cast<ledc_channel_t>(LEDC_CHANNEL_0 + (hw_motor_idx * 2));

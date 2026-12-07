@@ -52,9 +52,10 @@ WIN_LEN         = 256         # 128 ms @ 2 kHz
 HOP_LEN         = 128         # 50% overlap (15.625 Hz)
 NUM_CHANNELS    = 6
 NUM_CLASSES     = 5
-TRACK_WIDTH_M   = 0.172
+TRACK_WIDTH_M   = 0.145
 TURN_OMEGA_THR  = 0.25        # rad/s threshold defining active steering/turning
 TURN_VDIFF_THR  = 0.04        # m/s differential wheel speed threshold
+
 
 CLASS_NAMES = ["tile", "asphalt", "gravel", "grass", "lifted"]
 CHANNEL_NAMES = ["ax_hp", "ay_hp", "az_hp", "mean_speed", "current_ema", "abs_omega_z"]

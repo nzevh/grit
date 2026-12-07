@@ -24,7 +24,7 @@ ESP32_PORT   = 9999
 LUCKFOX_PORT = 9998
 WS_HOST      = "0.0.0.0"
 WS_PORT      = 8765
-TRACK_B_M    = 0.172
+TRACK_B_M    = 0.145
 DATASET_ROOT = Path(__file__).resolve().parent / "dataset_npz"
 
 # Set True if esp32s3/main/wifi_udp_telemetry.hpp has 13-byte LaptopCmdPacket (+mode_cmd, +clear_estop)

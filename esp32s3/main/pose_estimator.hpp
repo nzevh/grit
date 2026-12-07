@@ -48,8 +48,8 @@ public:
         float v_linear   = 0.5f * (v_left + v_right);
         float omega_enc  = (v_right - v_left) / track_width_m_;
         float yaw_resid  = std::fabs(gz_rad_s - omega_enc) + 1.5f * four_wd_slip_diff_m_s;
-        float cur_base   = (cfg::kDriveLayout == cfg::DriveLayout::FOUR_WD) ? 0.40f : 0.20f;
-        float cur_excess = std::max(0.0f, current_ema_a - (cur_base + 1.5f * std::fabs(v_linear)));
+        float cur_base   = (cfg::kDriveLayout == cfg::DriveLayout::FOUR_WD) ? 0.32f : 0.16f;
+        float cur_excess = std::max(0.0f, current_ema_a - (cur_base + 1.4f * std::fabs(v_linear)));
         float vib_excess = std::max(0.0f, accel_rms_g   - (0.05f + 0.8f * std::fabs(v_linear)));
 
         float slip = std::clamp(0.5f * yaw_resid + 0.3f * cur_excess + 0.2f * vib_excess, 0.0f, 1.0f);

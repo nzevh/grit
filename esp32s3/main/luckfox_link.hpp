@@ -122,9 +122,11 @@ public:
         std::memcpy(&tx_raw_buf_[3 + payload_len], &crc, 2);
 
         const size_t total_raw = payload_len + 5;
-        size_t enc_len = espp::Cobs::encode_packet(
-            std::span<const uint8_t>(tx_raw_buf_, total_raw),
-            std::span<uint8_t>(tx_enc_buf_, sizeof(tx_enc_buf_)));
+        
+        const std::span<const uint8_t> raw_view = std::span<const uint8_t>(tx_raw_buf_).first(total_raw);
+        const std::span<uint8_t> enc_view = std::span<uint8_t>(tx_enc_buf_);
+        size_t enc_len = espp::Cobs::encode_packet(raw_view, enc_view); // Automatically deduces full 1640-byte extent
+
         if (enc_len == 0) return false;
         return uart_write_bytes(cfg::kLuckfoxUartPort, tx_enc_buf_, enc_len) == static_cast<int>(enc_len);
     }    
@@ -135,9 +137,11 @@ public:
             if (byte == 0x00) {
                 if (rx_len_ > 5) {
                     uint8_t decoded[64];
-                    size_t dec_len = espp::Cobs::decode_packet(
-                        std::span<const uint8_t>(rx_buf_, rx_len_),
-                        std::span<uint8_t>(decoded, sizeof(decoded)));
+                    
+                    const std::span<const uint8_t> rx_view  = std::span<const uint8_t>(rx_buf_).first(rx_len_);
+                    const std::span<uint8_t> dec_view = std::span<uint8_t>(decoded);
+                    size_t dec_len = espp::Cobs::decode_packet(rx_view, dec_view);
+                    
                     rx_len_ = 0;
                     if (dec_len == 3 + sizeof(ClassPayload) + 2 &&
                         decoded[0] == static_cast<uint8_t>(MsgType::CLASS)) {
@@ -184,8 +188,6 @@ private:
     WinTxRecord win_tx_table_[8]{};
     uint32_t    win_tx_idx_{0};
 
-    uint8_t  tx_raw_buf_[1400]{};
-    uint8_t  tx_enc_buf_[1420]{};
     uint16_t tx_seq_{0};
     uint8_t  rx_buf_[128]{};
     size_t   rx_len_{0};

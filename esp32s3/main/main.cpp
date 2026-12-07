@@ -172,6 +172,12 @@ static void imu_task(void* arg) {
     }
 }
 
+static inline int16_t round_clamp_i16(float v) noexcept {
+    if (!std::isfinite(v)) return 0;
+    const float c = std::clamp(v, -32767.0f, 32767.0f);
+    return static_cast<int16_t>(c >= 0.0f ? (c + 0.5f) : (c - 0.5f));
+}
+
 // -------------------- CORE 1: 15.6 Hz DSP & Raw 2 kHz Batch Task (Priority 18) --------------------
 static void dsp_task(void* arg) {
     ESP_LOGI(TAG, "Calibrating stationary gyro bias for 3 seconds (keep robot still)...");
@@ -227,12 +233,12 @@ static void dsp_task(void* arg) {
                 s_dsp_raw_batch.sample_dt_us       = 500;
             }
             s_dsp_raw_batch.samples[raw_idx++] = ImuRawSampleInt16{
-                .ax = static_cast<int16_t>(std::clamp(std::lround(s.ax_g * kInvAccelScale), -32767L, 32767L)),
-                .ay = static_cast<int16_t>(std::clamp(std::lround(s.ay_g * kInvAccelScale), -32767L, 32767L)),
-                .az = static_cast<int16_t>(std::clamp(std::lround(s.az_g * kInvAccelScale), -32767L, 32767L)),
-                .gx = static_cast<int16_t>(std::clamp(std::lround(gx_corr * kInvGyroScale), -32767L, 32767L)),
-                .gy = static_cast<int16_t>(std::clamp(std::lround(gy_corr * kInvGyroScale), -32767L, 32767L)),
-                .gz = static_cast<int16_t>(std::clamp(std::lround(gz_corr * kInvGyroScale), -32767L, 32767L))
+                .ax = round_clamp_i16(s.ax_g * kInvAccelScale),
+                .ay = round_clamp_i16(s.ay_g * kInvAccelScale),
+                .az = round_clamp_i16(s.az_g * kInvAccelScale),
+                .gx = round_clamp_i16(gx_corr * kInvGyroScale),
+                .gy = round_clamp_i16(gy_corr * kInvGyroScale),
+                .gz = round_clamp_i16(gz_corr * kInvGyroScale)
             };
             if (raw_idx == 32) {
                 s_dsp_raw_batch.count         = 32;
@@ -256,17 +262,23 @@ static void dsp_task(void* arg) {
             if (hop_idx == 128) {
                 hop_idx = 0;
                 float rms = 0.0f;
+
                 float sum_abs_gz = 0.0f;
                 const float gz_bias = g_calib.gyro_bias_rad_s[2];
                 for (int i = 0; i < 128; ++i) {
-                    sum_abs_gz += std::fabs(hop[i].gz_rad_s - gz_bias);
+                    sum_abs_gz += std::fabs(s_dsp_hop[i].gz_rad_s - gz_bias);
                 }
                 const float mean_abs_gz_rad_s = sum_abs_gz * (1.0f / 128.0f);
+                const float mean_speed = 0.5f * (
+                    g_latest_v_left.load(std::memory_order_relaxed) +
+                    g_latest_v_right.load(std::memory_order_relaxed));
+                const float current_ema = g_latest_current_ema_a.load(std::memory_order_relaxed);
 
-                if (g_dsp.processHop(hop, mean_speed, current_ema, mean_abs_gz_rad_s, win, accel_rms)) {
+                if (g_dsp.processHop(s_dsp_hop, mean_speed, current_ema,
+                                     mean_abs_gz_rad_s, s_dsp_win_pkt, rms)) {
                     g_latest_accel_rms.store(rms, std::memory_order_relaxed);
                     if (uxQueueSpacesAvailable(g_window_queue) == 0) {
-                        WindowPayload drop_win;
+                        static WindowPayload drop_win;
                         xQueueReceive(g_window_queue, &drop_win, 0);
                     }
                     xQueueSend(g_window_queue, &s_dsp_win_pkt, 0);

@@ -60,7 +60,7 @@ private:
     int     last_count_[4]{0, 0, 0, 0};
     int32_t total_counts_[4]{0, 0, 0, 0};
 
-    float meters_per_count_{0.000154699f};
+    float meters_per_count_{0.0001449966f}; // pi * 0.0480 / 1040.0
     float target_v_[4]{0.0f, 0.0f, 0.0f, 0.0f};
     float v_filt_[4]{0.0f, 0.0f, 0.0f, 0.0f};
     float integral_[4]{0.0f, 0.0f, 0.0f, 0.0f};

@@ -7,13 +7,18 @@
 namespace neuma {
 
 static constexpr uint8_t kSurfaceColors[6][3] = {
-    { 60, 180, 220}, // 0: TILE
-    {110, 115, 125}, // 1: ASPHALT
-    {215, 165,  65}, // 2: GRAVEL / SAND
-    { 50, 185,  80}, // 3: GRASS
-    {180,  90, 210}, // 4: LIFTED
+    {226, 232, 240}, // 0: TILE
+    {100, 116, 139}, // 1: ASPHALT
+    {245, 158,  11}, // 2: GRAVEL / SAND
+    { 16, 185, 129}, // 3: GRASS
+    {167, 139, 250}, // 4: LIFTED
     {140, 150, 145}  // 5: UNKNOWN (ToF-only)
 };
+
+static inline float lerpAngleRad(float a0, float a1, float alpha) noexcept {
+    const float diff = std::atan2(std::sin(a1 - a0), std::cos(a1 - a0));
+    return a0 + alpha * diff;
+}
 
 TerrainMapper::TerrainMapper(const MapperConfig& cfg)
     : cfg_(cfg),
@@ -122,13 +127,13 @@ bool TerrainMapper::interpolatePose(uint64_t timestamp_us, PosePayload& out_pose
             const float alpha = (dt > 0.0) ? static_cast<float>((timestamp_us - p0.timestamp_us) / dt) : 0.0f;
 
             out_pose.timestamp_us = timestamp_us;
-            out_pose.x     = p0.x     + alpha * (p1.x - p0.x);
-            out_pose.y     = p0.y     + alpha * (p1.y - p0.y);
-            out_pose.z     = p0.z     + alpha * (p1.z - p0.z);
-            out_pose.yaw   = p0.yaw   + alpha * (p1.yaw - p0.yaw);
-            out_pose.pitch = p0.pitch + alpha * (p1.pitch - p0.pitch);
-            out_pose.roll  = p0.roll  + alpha * (p1.roll - p0.roll);
-            out_pose.speed = p0.speed + alpha * (p1.speed - p0.speed);
+            out_pose.x          = p0.x          + alpha * (p1.x - p0.x);
+            out_pose.y          = p0.y          + alpha * (p1.y - p0.y);
+            out_pose.z          = p0.z          + alpha * (p1.z - p0.z);
+            out_pose.yaw        = lerpAngleRad(p0.yaw, p1.yaw, alpha);
+            out_pose.pitch      = p0.pitch      + alpha * (p1.pitch - p0.pitch);
+            out_pose.roll       = p0.roll       + alpha * (p1.roll - p0.roll);
+            out_pose.speed      = p0.speed      + alpha * (p1.speed - p0.speed);
             out_pose.slip_score = p0.slip_score + alpha * (p1.slip_score - p0.slip_score);
             return true;
         }
@@ -296,7 +301,7 @@ void TerrainMapper::applyReturnToStartCorrection(float target_end_x, float targe
 
     std::cout << "[MAP] Return-to-Start Loop Drift Error: dx=" << err_x
               << "m, dy=" << err_y << "m, dz=" << err_z
-              << "m (3D norm=" << std::sqrt(err_x*err_x + err_y*err_y + err_z*err_z) << "m)\n";
+              << "m (3D norm=" << std::sqrt(err_x * err_x + err_y * err_y + err_z * err_z) << "m)\n";
 
     pose_ring_.clear();
     corrected_grid_.assign(kGridDim * kGridDim, GridCell{});
@@ -333,7 +338,6 @@ void TerrainMapper::applyReturnToStartCorrection(float target_end_x, float targe
 }
 
 bool TerrainMapper::exportPlyAndCsv(const std::string& base_path, bool use_corrected) {
-    // Copy grid under lock, then perform all disk I/O outside the lock (prevents priority inversion)
     std::vector<GridCell> snapshot;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -352,7 +356,7 @@ bool TerrainMapper::exportPlyAndCsv(const std::string& base_path, bool use_corre
     for (int gy = 0; gy < kGridDim; ++gy) {
         for (int gx = 0; gx < kGridDim; ++gx) {
             const GridCell& c = snapshot[gy * kGridDim + gx];
-            if (std::isnan(c.height_m)) continue; // Unknown cells stay unknown
+            if (std::isnan(c.height_m)) continue;
 
             const float wx = (gx - kOriginIdx + 0.5f) * kCellSizeM;
             const float wy = (gy - kOriginIdx + 0.5f) * kCellSizeM;
@@ -376,7 +380,7 @@ bool TerrainMapper::exportPlyAndCsv(const std::string& base_path, bool use_corre
             uint8_t r = kSurfaceColors[cls][0];
             uint8_t g = kSurfaceColors[cls][1];
             uint8_t b = kSurfaceColors[cls][2];
-            if (is_obs) { r = 255; g = 50; b = 50; }
+            if (is_obs) { r = 244; g = 63; b = 94; }
 
             vertex_idx_map[gy * kGridDim + gx] = static_cast<int32_t>(vertices.size());
             vertices.push_back({wx, wy, c.height_m, r, g, b});
@@ -384,7 +388,6 @@ bool TerrainMapper::exportPlyAndCsv(const std::string& base_path, bool use_corre
     }
     csv.close();
 
-    // Phase 8 Spec: Generate two triangles for each fully known 2x2 block of cells
     struct Tri { int32_t i0, i1, i2; };
     std::vector<Tri> faces;
     for (int gy = 0; gy < kGridDim - 1; ++gy) {
