@@ -1,11 +1,13 @@
 /**
- * NEUMA Mission Control — 5 cm voxel mapper, Mode 1 recorder, dual-board telemetry.
+ * NEUMA Mission Control — adaptive 5 cm terrain mapper, Mode 1 recorder, dual-board telemetry.
  * ES module. Must be served over http(s); browsers block modules on file://.
  */
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { PLYLoader } from 'three/addons/loaders/PLYLoader.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
+import { STLLoader } from 'three/addons/loaders/STLLoader.js';
 
 // Signals index.html's watchdog that the module loaded and parsed.
 window.__neumaBooted = true;
@@ -55,6 +57,9 @@ $('#legendRows').innerHTML =
 const viewportEl = $('#viewportContainer');
 const canvasEl   = $('#webgl-canvas');
 const BG = 0x0a0a0a;
+let lastRenderTime = 0;
+let sceneNeedsRender = true;
+const invalidateRender = () => { sceneNeedsRender = true; };
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(BG);
@@ -62,17 +67,47 @@ scene.fog = new THREE.FogExp2(BG, 0.05);
 
 const camera = new THREE.PerspectiveCamera(48, 1, 0.05, 140);
 camera.up.set(0, 0, 1);
-camera.position.set(-1.75, -2.25, 1.65);
+camera.position.set(-0.42, -0.54, 0.40);
 
-const renderer = new THREE.WebGLRenderer({ canvas: canvasEl, antialias: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+// Keep the visual quality high by default, then adapt only when measured
+// rendering cost shows that the current device needs help. HardwareConcurrency
+// and deviceMemory are hints, not hard capability guarantees.
+const DEVICE_PROFILE = (() => {
+  const cores = navigator.hardwareConcurrency || 4;
+  const memory = navigator.deviceMemory || (cores >= 12 ? 8 : (cores >= 8 ? 6 : 4));
+  const lowPower = cores <= 4 || memory <= 4;
+  const midPower = !lowPower && (cores <= 8 || memory <= 8);
+  const maxPixelRatio = (cores <= 2 || memory <= 2) ? 1.0
+    : lowPower ? 1.25 : midPower ? 1.6 : 2.0;
+  return {
+    lowPower,
+    renderFps: 60,
+    maxPixelRatio,
+    minPixelRatio: 0.70,
+    antialias: true,
+    surfaceIntervalMs: lowPower ? 800 : (midPower ? 500 : 350),
+  };
+})();
+
+const renderer = new THREE.WebGLRenderer({
+  canvas: canvasEl,
+  antialias: DEVICE_PROFILE.antialias,
+  powerPreference: 'high-performance',
+  precision: 'highp',
+  stencil: false,
+  depth: true,
+});
+let preferredPixelRatio = Math.min(window.devicePixelRatio || 1, DEVICE_PROFILE.maxPixelRatio);
+let observedDeviceDpr = window.devicePixelRatio || 1;
+renderer.setPixelRatio(preferredPixelRatio);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.1;
 
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
-controls.dampingFactor = 0.07;
+controls.dampingFactor = DEVICE_PROFILE.lowPower ? 0.10 : 0.07;
 controls.maxPolarAngle = Math.PI * 0.49;
+controls.addEventListener('change', invalidateRender);
 
 scene.add(new THREE.HemisphereLight(0xffffff, 0x0a0a0a, 0.95));
 const keyLight = new THREE.DirectionalLight(0xffffff, 1.3);
@@ -91,67 +126,373 @@ const TOTAL_CELLS = GRID_DIM * GRID_DIM;
 
 const cellVisitedTof   = new Uint8Array(TOTAL_CELLS);
 const cellVisitedWheel = new Uint8Array(TOTAL_CELLS);
-const cellHeight       = new Float32Array(TOTAL_CELLS).fill(NaN);
+// Raw Kalman/Luckfox height estimates are kept separately from the live display map.
+// This prevents repeated smoothing passes from progressively flattening the terrain.
+const cellHeightRaw    = new Float32Array(TOTAL_CELLS).fill(NaN);
+const cellHeight       = new Float32Array(TOTAL_CELLS).fill(NaN); // smoothed/display/export height
+const mapSmoothing     = { enabled: true, strength: 0.80 };
 const cellVariance     = new Float32Array(TOTAL_CELLS).fill(1.0);
 const cellRoughness    = new Float32Array(TOTAL_CELLS).fill(0.0);
 const cellClass        = new Uint8Array(TOTAL_CELLS).fill(255);
 const cellConf         = new Float32Array(TOTAL_CELLS).fill(0.0);
 const cellLogOdds      = new Float32Array(TOTAL_CELLS * 5).fill(0.0);
 
-const cubeMat   = new THREE.MeshStandardMaterial({ roughness: 0.65, metalness: 0.1 });
+const cubeMat = new THREE.MeshStandardMaterial({ roughness: 0.76, metalness: 0.02 });
 const voxelMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(0.047, 0.047, 0.05), cubeMat, TOTAL_CELLS);
 voxelMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
 voxelMesh.frustumCulled = false;
+voxelMesh.visible = false; // Continuous terrain surface is the default view.
+
+// Lambert shading is materially cheaper than PBR for a large terrain mesh.
+const terrainMaterial = new THREE.MeshLambertMaterial({
+  vertexColors: true,
+  side: THREE.FrontSide,
+  flatShading: false,
+});
+const terrainSurfaceMesh = new THREE.Mesh(new THREE.BufferGeometry(), terrainMaterial);
+terrainSurfaceMesh.frustumCulled = true;
+terrainSurfaceMesh.visible = true;
 
 const dummyObj = new THREE.Object3D();
 const tmpColor = new THREE.Color();
+const SURFACE_REBUILD_INTERVAL_MS = DEVICE_PROFILE.surfaceIntervalMs;
+let surfaceViewMode = 'surface';
+let terrainSurfaceDirty = true;
+let terrainRevision = 0;
+let terrainEpoch = 0;
+let terrainWorkerBusy = false;
+let lastTerrainSurfaceBuild = 0;
+let lastTerrainBuildRequest = 0;
+let terrainWorker = null;
 
-function hideAllInstances() {
-  dummyObj.position.set(0, 0, 0);
-  dummyObj.scale.set(0, 0, 0);
-  dummyObj.updateMatrix();
-  for (let i = 0; i < TOTAL_CELLS; i++) voxelMesh.setMatrixAt(i, dummyObj.matrix);
-  voxelMesh.instanceMatrix.needsUpdate = true;
+// Terrain reconstruction runs in a module worker so large grid processing never
+// blocks the controls, WebSocket callbacks, or WebGL render thread.
+try {
+  if (typeof Worker !== 'undefined') {
+    terrainWorker = new Worker(new URL('./terrain-worker.js', import.meta.url), { type: 'module' });
+    terrainWorker.onmessage = (event) => {
+      const data = event.data || {};
+      terrainWorkerBusy = false;
+      if (data.type === 'error') {
+        console.error('terrain worker:', data.message);
+        toast(`Terrain worker error: ${data.message}`);
+        terrainSurfaceDirty = true;
+        return;
+      }
+      if (data.type !== 'built') return;
+      // Ignore a result from before the user cleared/reset the map, but accept
+      // slightly stale live snapshots and schedule the next throttled build.
+      if (data.epoch !== terrainEpoch) {
+        terrainSurfaceDirty = true;
+        return;
+      }
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute('position', new THREE.BufferAttribute(data.positions, 3));
+      geometry.setAttribute('color', new THREE.BufferAttribute(data.colors, 3));
+      geometry.setAttribute('normal', new THREE.BufferAttribute(data.normals, 3));
+      if (data.indices.length) geometry.setIndex(new THREE.BufferAttribute(data.indices, 1));
+      geometry.boundingSphere = new THREE.Sphere(
+        new THREE.Vector3(...data.bounds.center), data.bounds.radius || 1
+      );
+      const oldGeometry = terrainSurfaceMesh.geometry;
+      terrainSurfaceMesh.geometry = geometry;
+      oldGeometry?.dispose();
+      terrainSurfaceMesh.visible = surfaceViewMode === 'surface' && !importedPlyMesh;
+      terrainSurfaceDirty = data.revision !== terrainRevision;
+      lastTerrainSurfaceBuild = performance.now();
+      invalidateRender();
+    };
+    terrainWorker.onerror = (event) => {
+      terrainWorkerBusy = false;
+      terrainSurfaceDirty = true;
+      console.error('terrain worker failed:', event.message || event);
+      toast('Terrain worker unavailable; reload the page to retry');
+    };
+  }
+} catch (error) {
+  console.warn('Terrain worker could not be created:', error);
 }
-hideAllInstances();
-for (let i = 0; i < TOTAL_CELLS; i++) voxelMesh.setColorAt(i, UNCLASSIFIED_COLOR);
-voxelMesh.instanceColor.needsUpdate = true;
+if (!terrainWorker) {
+  console.warn('Web Workers are unavailable. Terrain rebuilds will be disabled. Serve the app over HTTP or HTTPS.');
+}
+
+voxelMesh.count = 0; // Diagnostic instances are packed only when their view is selected.
 scene.add(voxelMesh);
+scene.add(terrainSurfaceMesh);
 
 let importedPlyMesh = null;
 
-// Rover avatar: white chassis, black deck + wheels
+// START_KIT
+/**
+ * 4W2D chassis kit built from the product sheet. Units are millimetres inside the
+ * group, scaled to metres on the outside.
+ *   origin = centre of the drive axle on the ground, +X forward, +Y left, +Z up
+ *   3 mm black acrylic plate 144 mm long, 48 mm rubber tyres, MG310 motors with hall
+ *   encoders, motor U-bracket, 2 x 1-inch swivel casters, 8 brass pillars, M3 hardware.
+ *   Overall width over the tyres = 145 mm (sheet: 145 x 144 mm).
+ */
+function buildChassisKit(envMap) {
+  const D = {
+    wheelR: 24, wheelW: 19, axleZ: 24,
+    plateX0: -28, plateX1: 116, plateHalfW: 53, plateT: 3, plateZ: 37,
+    casterX: 94, casterY: 24,
+  };
+  const kit = new THREE.Group();
+  kit.scale.setScalar(0.001);
+  const rig = { spinL: null, spinR: null, angL: 0, angR: 0, casters: [] };
+
+  const mat = (o, envI = 0.9) => {
+    const m = o.clearcoat !== undefined ? new THREE.MeshPhysicalMaterial(o) : new THREE.MeshStandardMaterial(o);
+    if (envMap) { m.envMap = envMap; m.envMapIntensity = envI; }
+    return m;
+  };
+  const M = {
+    acrylic: mat({ color: 0x0a0a0b, roughness: 0.16, metalness: 0, clearcoat: 1, clearcoatRoughness: 0.06 }, 1.1),
+    steel: mat({ color: 0xc6c9ce, roughness: 0.3, metalness: 1 }),
+    steelDark: mat({ color: 0x7c8086, roughness: 0.4, metalness: 1 }),
+    brass: mat({ color: 0xd2a15c, roughness: 0.32, metalness: 1 }),
+    zinc: mat({ color: 0xbfc2c8, roughness: 0.42, metalness: 0.9 }),
+    black: mat({ color: 0x0e0e0e, roughness: 0.55, metalness: 0.5 }, 0.6),
+    bracket: mat({ color: 0x141414, roughness: 0.5, metalness: 0.6 }, 0.7),
+    rubber: mat({ color: 0x0b0b0b, roughness: 0.9, metalness: 0, side: THREE.DoubleSide }, 0.35),
+    tread: mat({ color: 0x4a4a4a, roughness: 0.9, metalness: 0 }, 0.4),
+    rim: mat({ color: 0x151515, roughness: 0.3, metalness: 0.35 }, 1.4),
+    dish: mat({ color: 0x6a6e74, roughness: 0.4, metalness: 0.9 }, 1.0),
+    pcb: mat({ color: 0x0d6b3b, roughness: 0.55, metalness: 0.1 }, 0.6),
+    white: mat({ color: 0xf0eee6, roughness: 0.6, metalness: 0 }, 0.5),
+    casterTyre: mat({ color: 0x6a5648, roughness: 0.75, metalness: 0, side: THREE.DoubleSide }, 0.5),
+    casterHub: mat({ color: 0x9a9da3, roughness: 0.35, metalness: 0.9 }, 1.0),
+    chip: mat({ color: 0x050505, roughness: 0.4, metalness: 0 }, 0.5),
+  };
+
+  // ---------- helpers ----------
+  const add = (parent, geo, material, x = 0, y = 0, z = 0) => {
+    const m = new THREE.Mesh(geo, material);
+    m.position.set(x, y, z);
+    parent.add(m);
+    return m;
+  };
+  const zCyl = (parent, r1, r2, h, material, x, y, z0, seg = 32) => {
+    const g = new THREE.CylinderGeometry(r1, r2, h, seg);
+    g.rotateX(Math.PI / 2);
+    return add(parent, g, material, x, y, z0 + h / 2);
+  };
+  const arcPts = (cx, cy, r, a0, a1, n) => {
+    const p = [];
+    for (let i = 0; i <= n; i++) {
+      const a = a0 + (a1 - a0) * (i / n);
+      p.push(new THREE.Vector2(cx + r * Math.cos(a), cy + r * Math.sin(a)));
+    }
+    return p;
+  };
+  const circlePts = (cx, cy, r, n = 20) => arcPts(cx, cy, r, 0, Math.PI * 2, n).slice(0, -1);
+  const roundRect = (x0, y0, x1, y1, r, n = 6) => [
+    ...arcPts(x1 - r, y0 + r, r, -Math.PI / 2, 0, n),
+    ...arcPts(x1 - r, y1 - r, r, 0, Math.PI / 2, n),
+    ...arcPts(x0 + r, y1 - r, r, Math.PI / 2, Math.PI, n),
+    ...arcPts(x0 + r, y0 + r, r, Math.PI, Math.PI * 1.5, n),
+  ];
+  const stadium = (cx, cy, len, w, vertical) => {
+    const r = w / 2, a = len / 2 - r;
+    return vertical
+      ? [...arcPts(cx, cy + a, r, 0, Math.PI, 8), ...arcPts(cx, cy - a, r, Math.PI, Math.PI * 2, 8)]
+      : [...arcPts(cx + a, cy, r, -Math.PI / 2, Math.PI / 2, 8), ...arcPts(cx - a, cy, r, Math.PI / 2, Math.PI * 1.5, 8)];
+  };
+
+  // ---------- 3 mm acrylic base plate with the hole pattern ----------
+  const holes = [];
+  const hc = (x, y, r) => holes.push({ t: 'c', x, y, r });
+  const hs = (x, y, len, w, v) => holes.push({ t: 's', x, y, len, w, v });
+  const hr = (x, y, hx, hy) => holes.push({ t: 'r', x, y, hx, hy });
+  const pcx = (D.plateX0 + D.plateX1) / 2;           // plate centre x = 44
+  hc(pcx, 0, 6.5);                                    // big centre hole
+  [-19, 19].forEach((d) => { hs(pcx + d, 0, 14, 3.6, false); hs(pcx, d, 14, 3.6, true); }); // cross slots
+  [-43, 43].forEach((y) => hs(80, y, 30, 4, false));  // long edge slots
+  hr(0, -9, 2.2, 5.5); hr(0, 9, 2.2, 5.5);            // cable windows above the encoders
+  [-1, 1].forEach((sy) => [-10, 10].forEach((dx) => [-10, 10].forEach((dy) => hc(D.casterX + dx, sy * D.casterY + dy, 1.7))));
+  const standoffs = [];
+  [8, 30, 52, 74].forEach((x) => [-36, 36].forEach((y) => { standoffs.push([x, y]); hc(x, y, 1.6); }));
+  const brkScrews = [[-20, -42], [-20, -20], [-20, 20], [-20, 42]];
+  brkScrews.forEach(([x, y]) => hc(x, y, 1.7));
+  hc(85, 0, 1.7);                                     // sensor mast
+
+  const featDist = (h, px, py) => {
+    if (h.t === 'c') return Math.hypot(px - h.x, py - h.y) - h.r;
+    if (h.t === 's') {
+      const a = h.len / 2 - h.w / 2;
+      const ax = h.v ? h.x : h.x - a, ay = h.v ? h.y - a : h.y;
+      const bx = h.v ? h.x : h.x + a, by = h.v ? h.y + a : h.y;
+      const abx = bx - ax, aby = by - ay;
+      const t = Math.max(0, Math.min(1, ((px - ax) * abx + (py - ay) * aby) / (abx * abx + aby * aby)));
+      return Math.hypot(px - (ax + t * abx), py - (ay + t * aby)) - h.w / 2;
+    }
+    return Math.hypot(Math.max(Math.abs(px - h.x) - h.hx, 0), Math.max(Math.abs(py - h.y) - h.hy, 0));
+  };
+  const gridPts = [];
+  for (let x = -22; x <= 110; x += 12) {
+    for (let y = -48; y <= 48; y += 12) {
+      if (holes.every((h) => featDist(h, x, y) >= 4.0)) gridPts.push([x, y]);
+    }
+  }
+  const plateShape = new THREE.Shape(roundRect(D.plateX0, -D.plateHalfW, D.plateX1, D.plateHalfW, 3));
+  holes.forEach((h) => {
+    const pts = h.t === 'c' ? circlePts(h.x, h.y, h.r, 16)
+      : h.t === 's' ? stadium(h.x, h.y, h.len, h.w, h.v)
+      : roundRect(h.x - h.hx, h.y - h.hy, h.x + h.hx, h.y + h.hy, 0.8, 3);
+    plateShape.holes.push(new THREE.Path(pts));
+  });
+  gridPts.forEach(([x, y]) => plateShape.holes.push(new THREE.Path(circlePts(x, y, 1.6, 12))));
+  add(kit, new THREE.ExtrudeGeometry(plateShape, { depth: D.plateT, bevelEnabled: false, curveSegments: 1 }), M.acrylic, 0, 0, D.plateZ);
+
+  const topZ = D.plateZ + D.plateT;                    // 40
+  standoffs.forEach(([x, y]) => {                      // M3x4+6 brass pillars with screw heads
+    zCyl(kit, 2.95, 2.95, 6, M.brass, x, y, topZ, 6);
+    zCyl(kit, 2.3, 2.5, 1.4, M.black, x, y, topZ + 6, 16);
+  });
+  [-1, 1].forEach((sy) => [-10, 10].forEach((dx) => [-10, 10].forEach((dy) => {
+    zCyl(kit, 3.2, 3.2, 2.4, M.black, D.casterX + dx, sy * D.casterY + dy, topZ, 6);   // M3 hex nuts
+  })));
+  brkScrews.forEach(([x, y]) => zCyl(kit, 2.2, 2.9, 1.6, M.black, x, y, topZ, 20));   // M3x8 black screws
+
+  // ---------- motor U-bracket (under the motors, rear flange sticks out past the plate) ----------
+  add(kit, new THREE.BoxGeometry(30, 104, 1.5), M.bracket, 0, 0, 11.25);
+  [-41, 41].forEach((y) => add(kit, new THREE.BoxGeometry(1.5, 18, 25), M.bracket, -14.5, y, 23));   // two mounting ears
+  const flange = new THREE.Shape(roundRect(-34, -52, -13.75, 52, 1.5, 3));
+  flange.holes.push(new THREE.Path(stadium(-31, 0, 24, 3.2, true)));
+  brkScrews.forEach(([x, y]) => flange.holes.push(new THREE.Path(circlePts(x, y, 1.7, 12))));
+  add(kit, new THREE.ExtrudeGeometry(flange, { depth: 1.5, bevelEnabled: false, curveSegments: 1 }), M.bracket, 0, 0, D.plateZ - 1.5);
+
+  // ---------- one drive side: MG310 motor + hall encoder + 48 mm wheel ----------
+  const buildSide = (isRight) => {
+    const side = new THREE.Group();
+    if (!isRight) side.rotation.z = Math.PI;
+    kit.add(side);
+
+    const mo = new THREE.Group();
+    mo.position.z = D.axleZ;
+    side.add(mo);
+    const yCyl = (r, y0, y1, material, seg = 48) => add(mo, new THREE.CylinderGeometry(r, r, y1 - y0, seg), material, 0, (y0 + y1) / 2, 0);
+    yCyl(12, 40, 52, M.steel);            // gearbox housing
+    yCyl(12.6, 51, 52.2, M.steelDark);    // front flange
+    yCyl(4.5, 52.2, 54.5, M.steel, 24);   // output boss
+    yCyl(1.5, 54.5, 68, M.steel, 16);     // D-shaft
+    yCyl(11.6, 9, 40, M.steel);           // motor can
+    yCyl(11.7, 39.2, 40, M.steelDark);    // crimp ring
+    yCyl(10.6, 7.4, 9, M.black);          // rear cap
+    yCyl(5.2, 5.8, 7.4, M.chip, 24);      // encoder magnet
+    yCyl(11, 4.2, 5.8, M.pcb);            // hall encoder PCB
+    add(mo, new THREE.BoxGeometry(12, 3, 6), M.white, 0, 2.7, 7);                      // PH2.0 connector
+    [[5, -4], [-5, -6], [0, -8]].forEach(([x, z]) => add(mo, new THREE.BoxGeometry(3, 1, 2), M.chip, x, 3.7, z));
+
+    // wheel: rubber tyre, chevron tread, 10-window rim
+    const spin = new THREE.Group();
+    spin.position.set(0, D.wheelW / 2 + 53.5, D.axleZ);
+    side.add(spin);
+    const tyreProfile = [[17.5, -9.5], [21.8, -9.5], [23.2, -8.9], [23.9, -7.6], [24.1, -6], [24.1, 6], [23.9, 7.6], [23.2, 8.9], [21.8, 9.5], [17.5, 9.5], [17.5, -9.5]]
+      .map(([r, y]) => new THREE.Vector2(r, y));
+    add(spin, new THREE.LatheGeometry(tyreProfile, 72), M.rubber);
+
+    const N = 38;
+    const lugs = new THREE.InstancedMesh(new THREE.BoxGeometry(1.1, 7.6, 0.5), M.tread, N * 2);
+    const m4 = new THREE.Matrix4(), rz = new THREE.Matrix4();
+    const tang = new THREE.Vector3(), rad = new THREE.Vector3(), nrad = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0);
+    let k = 0;
+    for (let i = 0; i < N; i++) {
+      const th = (i / N) * Math.PI * 2;
+      rad.set(Math.cos(th), 0, Math.sin(th));
+      tang.set(-Math.sin(th), 0, Math.cos(th));
+      nrad.copy(rad).multiplyScalar(-1);
+      for (const sg of [-1, 1]) {
+        m4.makeBasis(tang, up, nrad);
+        m4.multiply(rz.makeRotationZ(sg * 0.66));
+        m4.setPosition(rad.x * 24.15, sg * 4.6, rad.z * 24.15);
+        lugs.setMatrixAt(k++, m4);
+      }
+    }
+    spin.add(lugs);
+
+    const rimShape = new THREE.Shape(circlePts(0, 0, 17.8, 64));
+    for (let i = 0; i < 10; i++) {
+      const a0 = (i * Math.PI) / 5 + 0.11;
+      rimShape.holes.push(new THREE.Path([...arcPts(0, 0, 15.6, a0, a0 + 0.42, 6), ...arcPts(0, 0, 8.6, a0 + 0.42, a0, 6)]));
+    }
+    const rimGeo = new THREE.ExtrudeGeometry(rimShape, { depth: 14, bevelEnabled: false, curveSegments: 1 });
+    rimGeo.translate(0, 0, -7);
+    rimGeo.rotateX(-Math.PI / 2);
+    add(spin, rimGeo, M.rim);
+    add(spin, new THREE.CylinderGeometry(17.6, 17.6, 1.2, 48), M.dish, 0, -4.5, 0);     // inner dish (the motor shows through the rim windows)
+    add(spin, new THREE.CylinderGeometry(7, 7, 15, 32), M.rim, 0, 0.5, 0);              // hub boss
+    add(spin, new THREE.CylinderGeometry(2.6, 2.6, 1, 16), M.steel, 0, 8.2, 0);        // shaft screw
+
+    if (isRight) rig.spinR = spin; else rig.spinL = spin;
+  };
+  buildSide(true);
+  buildSide(false);
+
+  // ---------- 1-inch swivel caster (origin at the pivot, ground plane z = 0) ----------
+  const buildCaster = () => {
+    const group = new THREE.Group();
+    add(group, new THREE.BoxGeometry(28, 28, 2), M.zinc, 0, 0, 36);                     // top plate
+    [[-10, -10], [-10, 10], [10, -10], [10, 10]].forEach(([x, y]) => zCyl(group, 2.4, 3, 1.4, M.steel, x, y, 33.6, 20));
+    zCyl(group, 10, 10, 2, M.steelDark, 0, 0, 33, 40);                                  // upper race
+
+    const swivel = new THREE.Group();
+    group.add(swivel);
+    zCyl(swivel, 9, 9, 2, M.steelDark, 0, 0, 31, 40);                                   // lower race
+    add(swivel, new THREE.BoxGeometry(21, 16.6, 2), M.zinc, -2.5, 0, 30);               // fork bridge
+    const fork = [[-13, 12.7], [-12, 9], [-9, 7], [-5, 7], [-2, 9], [-1, 12.7], [3, 20], [8, 26], [8, 30], [-13, 30], [-13, 22]]
+      .map(([x, z]) => new THREE.Vector2(x, z));
+    [-1, 1].forEach((sy) => {
+      const g = new THREE.ExtrudeGeometry(new THREE.Shape(fork), { depth: 1.6, bevelEnabled: false });
+      g.translate(0, 0, -0.8);
+      g.rotateX(Math.PI / 2);
+      add(swivel, g, M.zinc, 0, sy * 5.8, 0);
+    });
+    const wheel = new THREE.Group();
+    wheel.position.set(-7, 0, 12.7);
+    swivel.add(wheel);
+    const prof = [[7, -4.5], [11.8, -4.5], [12.5, -3.8], [12.7, -3], [12.7, 3], [12.5, 3.8], [11.8, 4.5], [7, 4.5], [7, -4.5]]
+      .map(([r, y]) => new THREE.Vector2(r, y));
+    add(wheel, new THREE.LatheGeometry(prof, 40), M.casterTyre);
+    add(wheel, new THREE.CylinderGeometry(7.2, 7.2, 9.4, 28), M.casterHub);
+    for (let i = 0; i < 5; i++) {                                                       // hub holes show the roll
+      const a = (i / 5) * Math.PI * 2;
+      [-1, 1].forEach((sy) => add(wheel, new THREE.CylinderGeometry(1.5, 1.5, 0.6, 12), M.chip, 4.6 * Math.cos(a), sy * 4.7, 4.6 * Math.sin(a)));
+    }
+    const bolt = add(swivel, new THREE.CylinderGeometry(2.1, 2.1, 15, 16), M.steel, -7, 0, 12.7);
+    [-7.5, 7.5].forEach((y) => add(swivel, new THREE.CylinderGeometry(3.2, 3.2, 1.4, 6), M.steel, -7, y, 12.7));
+    return { group, swivel, wheel, bolt };
+  };
+  [-1, 1].forEach((sy) => {
+    const c = buildCaster();
+    c.group.position.set(D.casterX, sy * D.casterY, 0);
+    kit.add(c.group);
+    rig.casters.push({ swivel: c.swivel, wheel: c.wheel, x: D.casterX, y: sy * D.casterY, psi: 0, roll: 0 });
+  });
+
+  // ---------- ToF sensor on a mast (matches the simulated ray origin: x 85 mm, z 140 mm, 35 deg down) ----------
+  zCyl(kit, 1.6, 1.6, 90, M.black, 85, 0, topZ, 16);
+  add(kit, new THREE.BoxGeometry(8, 8, 6), M.black, 85, 0, 131);
+  const tof = new THREE.Group();
+  tof.position.set(85, 0, 140);
+  tof.rotation.y = (35 * Math.PI) / 180;
+  kit.add(tof);
+  add(tof, new THREE.BoxGeometry(1.6, 20, 20), M.pcb);
+  add(tof, new THREE.BoxGeometry(1.2, 9.5, 5), M.chip, 1.4, 0, 0);
+
+  return { group: kit, rig };
+}
+// END_KIT
+
 const roverGroup = new THREE.Group();
-const chassis = new THREE.Mesh(
-  new THREE.BoxGeometry(0.23, 0.155, 0.062),
-  new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.4, metalness: 0.2 })
-);
-chassis.position.z = 0.064;
-roverGroup.add(chassis);
-
-const deck = new THREE.Mesh(
-  new THREE.BoxGeometry(0.16, 0.11, 0.01),
-  new THREE.MeshStandardMaterial({ color: 0x4db380, emissive: 0x143626, roughness: 0.4 })
-);
-deck.position.set(-0.01, 0, 0.098);
-roverGroup.add(deck);
-
-const tofHead = new THREE.Mesh(
-  new THREE.BoxGeometry(0.025, 0.04, 0.022),
-  new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0x555555 })
-);
-tofHead.position.set(0.105, 0, 0.11);
-tofHead.rotation.y = 0.55;
-roverGroup.add(tofHead);
-
-const wheelGeom = new THREE.CylinderGeometry(0.024, 0.024, 0.022, 20);
-const wheelMat  = new THREE.MeshStandardMaterial({ color: 0x262626, roughness: 0.85 });
-[[0.062, 0.0725], [0.062, -0.0725], [-0.062, 0.0725], [-0.062, -0.0725]].forEach(([wx, wy]) => {
-  const w = new THREE.Mesh(wheelGeom, wheelMat);
-  w.rotation.x = Math.PI / 2; // cylinder axis along Y so wheels roll forward on X
-  w.position.set(wx, wy, 0.024);
-  roverGroup.add(w);
-});
+roverGroup.rotation.order = 'ZYX';          // yaw about world Z, then pitch/roll about the rover's own axes
+// Avoid generating a PMREM environment texture at startup: direct scene
+// lighting is sufficient for the small rover model and saves GPU memory.
+const roverKit = buildChassisKit(null);
+const kitRig = roverKit.rig;
+window.__neuma = { kitRig, roverGroup, get state() { return state; }, get cellHeight() { return cellHeight; }, get cellHeightRaw() { return cellHeightRaw; }, get mapSmoothing() { return mapSmoothing; }, get terrainSurfaceMesh() { return terrainSurfaceMesh; }, get surfaceViewMode() { return surfaceViewMode; }, get worldToGrid() { return worldToGrid; }, get performanceProfile() { return { ...DEVICE_PROFILE, currentFpsCap: 1000 / currentRenderIntervalMs, pixelRatio: renderer.getPixelRatio(), gpuTimerSupported: Boolean(gpuTimerExt), lastGpuRenderMs }; } };   // debug handle for tests
+roverGroup.add(roverKit.group);
+const proceduralRover = [roverKit.group];
 scene.add(roverGroup);
 
 // ToF rays
@@ -180,14 +521,29 @@ function pushTrailPoint(x, y, z) {
   trailCount++;
   trailGeom.attributes.position.needsUpdate = true;
   trailGeom.setDrawRange(0, trailCount);
+  invalidateRender();
 }
 
+let viewportWidth = 0;
+let viewportHeight = 0;
 function resizeViewport() {
   const w = Math.max(10, viewportEl.clientWidth);
   const h = Math.max(10, viewportEl.clientHeight);
+  const deviceDpr = window.devicePixelRatio || 1;
+  const dprChanged = Math.abs(deviceDpr - observedDeviceDpr) > 0.01;
+  if (w === viewportWidth && h === viewportHeight && !dprChanged) return;
+  if (dprChanged) {
+    observedDeviceDpr = deviceDpr;
+    preferredPixelRatio = Math.min(deviceDpr, DEVICE_PROFILE.maxPixelRatio);
+    if (renderer.getPixelRatio() > preferredPixelRatio) renderer.setPixelRatio(preferredPixelRatio);
+  }
+  viewportWidth = w;
+  viewportHeight = h;
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
   renderer.setSize(w, h, false);
+  lastRenderTime = 0;
+  invalidateRender();
 }
 new ResizeObserver(resizeViewport).observe(viewportEl);
 resizeViewport();
@@ -196,9 +552,12 @@ resizeViewport();
 // 3. SYNTHETIC ARENA + VOXEL SHADERS
 // ============================================================================
 function sampleTrueEnvironment(wx, wy) {
-  let z = 0.07 * Math.sin(wx * 0.85) * Math.cos(wy * 0.85);
-  if (wx >= 0.4 && wx < 1.0 && Math.abs(wy) < 1.0) z = (wx - 0.4) * 0.30;
-  else if (wx >= 1.0 && wx <= 2.6 && Math.abs(wy) < 1.0) z = 0.18;
+  // Smooth blend between the rolling floor and the ramp/plateau corridor, so there are no vertical cliffs.
+  const sstep = (a, b, v) => { const t = clamp((v - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+  const base = 0.07 * Math.sin(wx * 0.85) * Math.cos(wy * 0.85);
+  const corr = (1 - sstep(1.0, 1.5, Math.abs(wy))) * sstep(0.35, 0.45, wx) * (1 - sstep(2.6, 3.1, wx));
+  const ramp = clamp((wx - 0.4) * 0.30, 0, 0.18);
+  let z = base * (1 - corr) + ramp * corr;
 
   let surfClass = 0;
   const r = Math.hypot(wx, wy);
@@ -215,6 +574,46 @@ let mappedVoxelCount = 0;
 let wheelCrossedCount = 0;
 let tofOnlyCellCount = 0;
 const classCellCounts = [0, 0, 0, 0, 0];
+const mappedCellFlags = new Uint8Array(TOTAL_CELLS);
+const mappedCellIndices = [];
+const voxelSlotByCell = new Int32Array(TOTAL_CELLS).fill(-1);
+const mapTouchStamp = new Uint32Array(TOTAL_CELLS);
+let mapTouchGeneration = 0;
+const smoothTouchStamp = new Uint32Array(TOTAL_CELLS);
+let smoothTouchGeneration = 0;
+
+function markCellMapped(idx) {
+  if (mappedCellFlags[idx]) return false;
+  mappedCellFlags[idx] = 1;
+  mappedCellIndices.push(idx);
+  mappedVoxelCount++;
+  if (surfaceViewMode === 'voxels') {
+    voxelSlotByCell[idx] = mappedCellIndices.length - 1;
+    voxelMesh.count = mappedCellIndices.length;
+  }
+  return true;
+}
+
+function beginMapTouchBatch() {
+  mapTouchGeneration = (mapTouchGeneration + 1) >>> 0;
+  if (mapTouchGeneration === 0) {
+    mapTouchStamp.fill(0);
+    mapTouchGeneration = 1;
+  }
+  return { generation: mapTouchGeneration, indices: [] };
+}
+
+function queueMapCell(batch, idx) {
+  if (mapTouchStamp[idx] === batch.generation) return;
+  mapTouchStamp[idx] = batch.generation;
+  batch.indices.push(idx);
+}
+
+function markTerrainDirty() {
+  terrainSurfaceDirty = true;
+  terrainRevision++;
+  invalidateRender();
+}
 
 function worldToGrid(wx, wy) {
   const gx = Math.floor(wx / CELL_SIZE) + ORIGIN_IDX;
@@ -223,62 +622,251 @@ function worldToGrid(wx, wy) {
   return gy * GRID_DIM + gx;
 }
 
-function updateVoxelVisual(idx) {
+function getMapCellColor(idx, target = tmpColor) {
   const h = cellHeight[idx];
-  if (Number.isNaN(h)) return;
-
-  const gx = idx % GRID_DIM;
-  const gy = Math.floor(idx / GRID_DIM);
-  const baseZ = -0.05;
-  const colHeight = Math.max(0.05, (h - baseZ) + 0.025);
-
-  dummyObj.position.set((gx - ORIGIN_IDX + 0.5) * CELL_SIZE, (gy - ORIGIN_IDX + 0.5) * CELL_SIZE, baseZ + colHeight * 0.5);
-  dummyObj.rotation.set(0, 0, 0);
-  dummyObj.scale.set(1, 1, colHeight / 0.05);
-  dummyObj.updateMatrix();
-  voxelMesh.setMatrixAt(idx, dummyObj.matrix);
-
   const cls = cellClass[idx];
   const hNorm = clamp((h + 0.10) / 0.35, 0, 1);
   if (renderColorMode === 'elev') {
-    tmpColor.setHSL(0.56 - 0.42 * hNorm, 0.82, 0.24 + 0.46 * hNorm);
+    target.setHSL(0.56 - 0.42 * hNorm, 0.82, 0.24 + 0.46 * hNorm);
   } else if (renderColorMode === 'rough') {
     const r = clamp(cellRoughness[idx] / 0.45, 0, 1);
-    tmpColor.setRGB(0.12 + 0.84 * r, 0.78 - 0.52 * r, 0.45 - 0.25 * r);
+    target.setRGB(0.12 + 0.84 * r, 0.78 - 0.52 * r, 0.45 - 0.25 * r);
   } else if (renderColorMode === 'var') {
     const v = clamp(cellVariance[idx] / 0.002, 0, 1);
-    tmpColor.setRGB(0.22 + 0.74 * v, 0.75 - 0.42 * v, 0.96 - 0.65 * v);
+    target.setRGB(0.22 + 0.74 * v, 0.75 - 0.42 * v, 0.96 - 0.65 * v);
   } else if (cls < 5) {
-    tmpColor.copy(CLASSES[cls].threeCol);
-  } else if (renderColorMode === 'class') {
-    tmpColor.setRGB(0.16 + 0.16 * hNorm, 0.16 + 0.16 * hNorm, 0.17 + 0.17 * hNorm);
+    target.copy(CLASSES[cls].threeCol);
   } else {
-    tmpColor.copy(UNCLASSIFIED_COLOR);
+    target.copy(UNCLASSIFIED_COLOR);
   }
-  voxelMesh.setColorAt(idx, tmpColor);
+  return target;
+}
+
+function updateVoxelVisual(idx) {
+  const h = cellHeight[idx];
+  const slot = voxelSlotByCell[idx];
+  if (!Number.isFinite(h) || slot < 0) return;
+
+  const gx = idx % GRID_DIM;
+  const gy = Math.floor(idx / GRID_DIM);
+  const baseZ = -0.30;
+  const colHeight = Math.max(0.001, (h - 0.008) - baseZ);
+  dummyObj.position.set(
+    (gx - ORIGIN_IDX + 0.5) * CELL_SIZE,
+    (gy - ORIGIN_IDX + 0.5) * CELL_SIZE,
+    baseZ + colHeight * 0.5
+  );
+  dummyObj.rotation.set(0, 0, 0);
+  dummyObj.scale.set(1, 1, colHeight / 0.05);
+  dummyObj.updateMatrix();
+  voxelMesh.setMatrixAt(slot, dummyObj.matrix);
+  getMapCellColor(idx, tmpColor);
+  voxelMesh.setColorAt(slot, tmpColor);
 }
 
 function flushVoxels() {
+  if (surfaceViewMode !== 'voxels') return;
   voxelMesh.instanceMatrix.needsUpdate = true;
-  voxelMesh.instanceColor.needsUpdate  = true;
+  voxelMesh.instanceColor.needsUpdate = true;
+}
+
+function rebuildVoxelInstances() {
+  voxelSlotByCell.fill(-1);
+  for (let i = 0; i < mappedCellIndices.length; i++) {
+    const idx = mappedCellIndices[i];
+    voxelSlotByCell[idx] = i;
+    updateVoxelVisual(idx);
+  }
+  voxelMesh.count = mappedCellIndices.length;
+  flushVoxels();
+}
+
+// Per-cell bilateral filtering. Spatial weights are precomputed, and map
+// cells are updated once per sensor batch rather than once per ToF ray.
+const BILATERAL_RADIUS = 1;
+const BILATERAL_SIGMA_HEIGHT = 0.055;
+const BILATERAL_OFFSETS = [];
+for (let dy = -BILATERAL_RADIUS; dy <= BILATERAL_RADIUS; dy++) {
+  for (let dx = -BILATERAL_RADIUS; dx <= BILATERAL_RADIUS; dx++) {
+    const spatialWeight = Math.exp(-(dx * dx + dy * dy) / (2 * 1.15 * 1.15));
+    BILATERAL_OFFSETS.push({ dx, dy, spatialWeight });
+  }
+}
+
+function calculateSmoothedHeight(idx) {
+  const rawCenter = cellHeightRaw[idx];
+  if (!Number.isFinite(rawCenter)) return NaN;
+  if (!mapSmoothing.enabled || mapSmoothing.strength <= 0) return rawCenter;
+
+  const gx = idx % GRID_DIM;
+  const gy = Math.floor(idx / GRID_DIM);
+  let weightedHeight = 0;
+  let totalWeight = 0;
+  const invRange = 1 / (2 * BILATERAL_SIGMA_HEIGHT * BILATERAL_SIGMA_HEIGHT);
+  for (let k = 0; k < BILATERAL_OFFSETS.length; k++) {
+    const o = BILATERAL_OFFSETS[k];
+    const nx = gx + o.dx;
+    const ny = gy + o.dy;
+    if (nx < 0 || nx >= GRID_DIM || ny < 0 || ny >= GRID_DIM) continue;
+    const ni = ny * GRID_DIM + nx;
+    if (!mappedCellFlags[ni]) continue;
+    const h = cellHeightRaw[ni];
+    if (!Number.isFinite(h)) continue;
+    const dh = h - rawCenter;
+    const weight = o.spatialWeight * Math.exp(-(dh * dh) * invRange);
+    weightedHeight += h * weight;
+    totalWeight += weight;
+  }
+  if (totalWeight <= 1e-9) return rawCenter;
+  const filtered = weightedHeight / totalWeight;
+  return rawCenter + (filtered - rawCenter) * clamp(mapSmoothing.strength, 0, 1);
+}
+
+function refreshSmoothedCells(batch) {
+  if (!batch.indices.length) return;
+
+  // A new neighbour changes the bilateral estimate of nearby cells too.
+  // Recompute the local 3x3 neighbourhood once per sensor batch, not once per ray.
+  smoothTouchGeneration = (smoothTouchGeneration + 1) >>> 0;
+  if (smoothTouchGeneration === 0) {
+    smoothTouchStamp.fill(0);
+    smoothTouchGeneration = 1;
+  }
+  const affected = [];
+  for (let i = 0; i < batch.indices.length; i++) {
+    const center = batch.indices[i];
+    const gx = center % GRID_DIM;
+    const gy = Math.floor(center / GRID_DIM);
+    for (let dy = -BILATERAL_RADIUS; dy <= BILATERAL_RADIUS; dy++) {
+      const ny = gy + dy;
+      if (ny < 0 || ny >= GRID_DIM) continue;
+      for (let dx = -BILATERAL_RADIUS; dx <= BILATERAL_RADIUS; dx++) {
+        const nx = gx + dx;
+        if (nx < 0 || nx >= GRID_DIM) continue;
+        const idx = ny * GRID_DIM + nx;
+        if (!mappedCellFlags[idx] || smoothTouchStamp[idx] === smoothTouchGeneration) continue;
+        smoothTouchStamp[idx] = smoothTouchGeneration;
+        affected.push(idx);
+      }
+    }
+  }
+
+  for (let i = 0; i < affected.length; i++) {
+    const idx = affected[i];
+    const smoothH = calculateSmoothedHeight(idx);
+    if (!Number.isFinite(smoothH)) continue;
+    cellHeight[idx] = smoothH;
+    if (surfaceViewMode === 'voxels') updateVoxelVisual(idx);
+  }
+  if (surfaceViewMode === 'voxels') flushVoxels();
+  markTerrainDirty();
+}
+
+function rebuildSmoothedMap() {
+  for (let i = 0; i < mappedCellIndices.length; i++) {
+    const idx = mappedCellIndices[i];
+    const smoothH = calculateSmoothedHeight(idx);
+    if (!Number.isFinite(smoothH)) continue;
+    cellHeight[idx] = smoothH;
+    if (surfaceViewMode === 'voxels') updateVoxelVisual(idx);
+  }
+  if (surfaceViewMode === 'voxels') flushVoxels();
+  markTerrainDirty();
 }
 
 function refreshAllVoxelColors() {
-  for (let i = 0; i < TOTAL_CELLS; i++) {
-    if (cellVisitedTof[i] || cellVisitedWheel[i]) updateVoxelVisual(i);
+  if (surfaceViewMode === 'voxels') rebuildVoxelInstances();
+  terrainMaterial.wireframe = renderColorMode === 'wire';
+  cubeMat.wireframe = renderColorMode === 'wire';
+  markTerrainDirty();
+}
+
+function requestTerrainRebuild(force = false) {
+  if (!terrainWorker || importedPlyMesh) return;
+  if (!mappedVoxelCount) { terrainSurfaceDirty = false; return; }
+  if (!force && !terrainSurfaceDirty) return;
+  if (terrainWorkerBusy) return;
+
+  const now = performance.now();
+  const densityFactor = 1 + 0.65 * clamp(mappedVoxelCount / TOTAL_CELLS, 0, 1);
+  const buildInterval = SURFACE_REBUILD_INTERVAL_MS * densityFactor;
+  if (!force && now - lastTerrainBuildRequest < buildInterval) return;
+
+  const heights = cellHeight.slice();
+  const valid = mappedCellFlags.slice();
+  const classes = cellClass.slice();
+  const roughness = cellRoughness.slice();
+  const variance = cellVariance.slice();
+  const palette = new Float32Array(CLASSES.length * 3);
+  for (let i = 0; i < CLASSES.length; i++) {
+    palette[i * 3] = CLASSES[i].threeCol.r;
+    palette[i * 3 + 1] = CLASSES[i].threeCol.g;
+    palette[i * 3 + 2] = CLASSES[i].threeCol.b;
   }
-  flushVoxels();
+
+  terrainWorkerBusy = true;
+  lastTerrainBuildRequest = now;
+  try {
+    terrainWorker.postMessage({
+      type: 'build',
+      id: now,
+      revision: terrainRevision,
+      epoch: terrainEpoch,
+      gridDim: GRID_DIM,
+      originIndex: ORIGIN_IDX,
+      cellSize: CELL_SIZE,
+      heights,
+      valid,
+      classes,
+      roughness,
+      variance,
+      palette,
+      colorMode: renderColorMode,
+      smoothingEnabled: mapSmoothing.enabled,
+      smoothingStrength: mapSmoothing.strength,
+    }, [heights.buffer, valid.buffer, classes.buffer, roughness.buffer, variance.buffer, palette.buffer]);
+  } catch (error) {
+    terrainWorkerBusy = false;
+    console.error('Could not dispatch terrain build:', error);
+    toast('Could not start terrain reconstruction');
+  }
+}
+
+function setMapGeometryMode(mode) {
+  surfaceViewMode = mode === 'voxels' ? 'voxels' : 'surface';
+  terrainSurfaceMesh.visible = surfaceViewMode === 'surface' && !importedPlyMesh;
+  voxelMesh.visible = surfaceViewMode === 'voxels' && !importedPlyMesh;
+  $('#surfaceViewBtn').classList.toggle('active', surfaceViewMode === 'surface');
+  $('#voxelViewBtn').classList.toggle('active', surfaceViewMode === 'voxels');
+  if (surfaceViewMode === 'surface') {
+    requestTerrainRebuild(true);
+  } else {
+    refreshAllVoxelColors();
+  }
+  invalidateRender();
+  toast(surfaceViewMode === 'surface' ? 'Continuous terrain surface view' : '5 cm voxel diagnostic view');
 }
 
 function clearVoxelMap() {
   if (importedPlyMesh) {
     scene.remove(importedPlyMesh);
-    importedPlyMesh.geometry.dispose();
+    importedPlyMesh.geometry?.dispose();
+    const oldMaterials = Array.isArray(importedPlyMesh.material) ? importedPlyMesh.material : [importedPlyMesh.material];
+    oldMaterials.filter(Boolean).forEach((material) => material.dispose());
     importedPlyMesh = null;
-    voxelMesh.visible = true;
+    terrainSurfaceMesh.visible = surfaceViewMode === 'surface';
+    voxelMesh.visible = surfaceViewMode === 'voxels';
+    terrainSurfaceDirty = true;
   }
   cellVisitedTof.fill(0);
   cellVisitedWheel.fill(0);
+  mappedCellFlags.fill(0);
+  mappedCellIndices.length = 0;
+  voxelSlotByCell.fill(-1);
+  voxelMesh.count = 0;
+  terrainEpoch++;
+  markTerrainDirty();
+  cellHeightRaw.fill(NaN);
   cellHeight.fill(NaN);
   cellVariance.fill(1.0);
   cellRoughness.fill(0.0);
@@ -289,9 +877,12 @@ function clearVoxelMap() {
   wheelCrossedCount = 0;
   tofOnlyCellCount = 0;
   classCellCounts.fill(0);
-  hideAllInstances();
+  terrainSurfaceMesh.geometry.dispose();
+  terrainSurfaceMesh.geometry = new THREE.BufferGeometry();
+  terrainSurfaceDirty = true;
   trailCount = 0;
   trailGeom.setDrawRange(0, 0);
+  invalidateRender();
   toast('Cleared all voxel cells');
 }
 
@@ -403,7 +994,7 @@ function computeWheelCommands(dt) {
       while (diff < -Math.PI) diff += 2 * Math.PI;
       turn = clamp(diff * 2.2, -1.6, 1.6);
     }
-    const halfDiff = 0.5 * (turn * 1.25) * 0.145;
+    const halfDiff = 0.5 * (turn * 1.25) * 0.126;
     vL = base - halfDiff; vR = base + halfDiff;
   }
   state.cmdVLeft = vL;
@@ -417,17 +1008,43 @@ function pushHistories(ax, ay, az, spd, cur, absOmega, tgt) {
   push(state.histPidTarget, tgt); push(state.histPidActual, spd);
 }
 
+const cameraFollowOffset = new THREE.Vector3();
 function updateRover3DAndCamera() {
   roverGroup.position.set(state.x, state.y, state.z);
   roverGroup.rotation.set(state.roll, state.pitch, state.yaw);
   if (state.followCam) {
-    const offset = new THREE.Vector3().subVectors(camera.position, controls.target);
+    cameraFollowOffset.subVectors(camera.position, controls.target);
     controls.target.set(state.x, state.y, state.z + 0.06);
-    camera.position.copy(controls.target).add(offset);
+    camera.position.copy(controls.target).add(cameraFollowOffset);
   }
+  invalidateRender();
 }
 
 const WHEEL_OFFSETS = [[-0.02, -0.02], [-0.02, 0.02], [0.02, -0.02], [0.02, 0.02]];
+
+function wrapPi(a) { while (a > Math.PI) a -= 2 * Math.PI; while (a < -Math.PI) a += 2 * Math.PI; return a; }
+
+// Spin the drive wheels from wheel speed and let the casters swivel to follow the travel direction.
+function updateKitAnimation(dt) {
+  const moving = Math.abs(state.vLeft) + Math.abs(state.vRight) > 0.002;
+  if (moving) invalidateRender();
+  kitRig.angL += (state.vLeft * dt) / 0.024;
+  kitRig.angR += (state.vRight * dt) / 0.024;
+  kitRig.spinL.rotation.y = -kitRig.angL;   // left side is mounted rotated 180 deg about Z
+  kitRig.spinR.rotation.y = kitRig.angR;
+  const v = 0.5 * (state.vLeft + state.vRight);
+  const w = (state.vRight - state.vLeft) / 0.126;
+  for (const c of kitRig.casters) {
+    const vx = v - w * c.y * 0.001, vy = w * c.x * 0.001;
+    const sp = Math.hypot(vx, vy);
+    if (sp > 0.01) {
+      c.psi += wrapPi(Math.atan2(vy, vx) - c.psi) * Math.min(1, dt * 10);
+      c.roll += (sp * dt) / 0.0127;
+    }
+    c.swivel.rotation.z = c.psi;
+    c.wheel.rotation.y = c.roll;
+  }
+}
 
 function stepHardwareTwin(dt) {
   if (state.runState !== 1) {
@@ -437,7 +1054,7 @@ function stepHardwareTwin(dt) {
   }
 
   state.runElapsedSec += dt;
-  const trackB = 0.145;
+  const trackB = 0.126;
 
   state.vLeft  += (state.cmdVLeft  - state.vLeft)  * Math.min(1, dt * 14);
   state.vRight += (state.cmdVRight - state.vRight) * Math.min(1, dt * 14);
@@ -457,10 +1074,16 @@ function stepHardwareTwin(dt) {
   state.x = clamp(state.x + state.vLinear * Math.cos(state.yaw) * dt, -4.75, 4.75);
   state.y = clamp(state.y + state.vLinear * Math.sin(state.yaw) * dt, -4.75, 4.75);
 
-  const envHere  = sampleTrueEnvironment(state.x, state.y);
-  const envAhead = sampleTrueEnvironment(state.x + 0.12 * Math.cos(state.yaw), state.y + 0.12 * Math.sin(state.yaw));
-  state.pitch = -Math.atan2(envAhead.z - envHere.z, 0.12); // nose-up slope = negative rotation about +Y
-  state.z = envHere.z;
+  const cyw = Math.cos(state.yaw), syw = Math.sin(state.yaw);
+  const groundAt = (bx, by) => sampleTrueEnvironment(state.x + cyw * bx - syw * by, state.y + syw * bx + cyw * by).z;
+  const zL = groundAt(0, 0.063), zR = groundAt(0, -0.063);                       // drive wheel contacts
+  const zF = 0.5 * (groundAt(0.087, 0.024) + groundAt(0.087, -0.024));           // caster contacts
+  const zW = 0.5 * (zL + zR);
+  const kPose = Math.min(1, dt * 25);                                            // light smoothing, no teleporting
+  state.z += (zW - state.z) * kPose;
+  state.pitch += (-Math.atan2(zF - zW, 0.087) - state.pitch) * kPose;           // nose-up slope = negative about +Y
+  state.roll += (Math.atan2(zL - zR, 0.126) - state.roll) * kPose;              // left side high = positive roll
+  const envHere = sampleTrueEnvironment(state.x, state.y);
 
   const activeSurfId = state.selectedSurfMenu < 5 ? state.selectedSurfMenu : envHere.surfClass;
   const spec = CLASSES[activeSurfId];
@@ -508,7 +1131,7 @@ function stepHardwareTwin(dt) {
   const oy = state.y + sy * TOF_MOUNT_X;
   const oz = state.z + TOF_MOUNT_Z;
   const rMeas = 0.0004 * (1 + 4 * state.slipScore);
-  let dirty = false;
+  const touchedBatch = beginMapTouchBatch();
 
   for (let i = 0; i < 64; i++) {
     const [bx, by, bz] = tofRaysBody[i];
@@ -528,18 +1151,18 @@ function stepHardwareTwin(dt) {
 
     const idx = worldToGrid(hx, hy);
     if (idx < 0) continue;
-    if (!cellVisitedTof[idx] && !cellVisitedWheel[idx]) { mappedVoxelCount++; tofOnlyCellCount++; }
+    if (markCellMapped(idx) && !cellVisitedWheel[idx]) tofOnlyCellCount++;
     cellVisitedTof[idx] = 1;
-    if (Number.isNaN(cellHeight[idx])) {
-      cellHeight[idx] = measZ; cellVariance[idx] = rMeas;
+    if (!Number.isFinite(cellHeightRaw[idx])) {
+      cellHeightRaw[idx] = measZ;
+      cellVariance[idx] = rMeas;
     } else {
       const s2 = cellVariance[idx];
       const K = s2 / (s2 + rMeas);
-      cellHeight[idx] += K * (measZ - cellHeight[idx]);
+      cellHeightRaw[idx] += K * (measZ - cellHeightRaw[idx]);
       cellVariance[idx] = (1 - K) * s2;
     }
-    updateVoxelVisual(idx);
-    dirty = true;
+    queueMapCell(touchedBatch, idx);
   }
   tofRayGeom.attributes.position.needsUpdate = true;
 
@@ -551,12 +1174,14 @@ function stepHardwareTwin(dt) {
       const idx = worldToGrid(wx + dx, wy + dy);
       if (idx < 0) continue;
 
-      if (!cellVisitedTof[idx] && !cellVisitedWheel[idx]) mappedVoxelCount++;
+      const wasMapped = mappedCellFlags[idx] === 1;
+      if (!wasMapped) markCellMapped(idx);
       else if (cellVisitedTof[idx] && !cellVisitedWheel[idx]) tofOnlyCellCount = Math.max(0, tofOnlyCellCount - 1);
       if (!cellVisitedWheel[idx]) { cellVisitedWheel[idx] = 1; wheelCrossedCount++; }
 
-      if (!Number.isNaN(cellHeight[idx]) && cellVisitedTof[idx]) state.zDriftOffset += 0.015 * (cellHeight[idx] - state.z);
-      else if (Number.isNaN(cellHeight[idx])) { cellHeight[idx] = state.z; cellVariance[idx] = 0.001; }
+      if (Number.isFinite(cellHeightRaw[idx]) && cellVisitedTof[idx]) state.zDriftOffset += 0.015 * (cellHeightRaw[idx] - state.z);
+      else if (!Number.isFinite(cellHeightRaw[idx])) { cellHeightRaw[idx] = state.z; cellVariance[idx] = 0.001; }
+      queueMapCell(touchedBatch, idx);
 
       cellRoughness[idx] = cellRoughness[idx] === 0 ? state.accelRms : 0.3 * state.accelRms + 0.7 * cellRoughness[idx];
 
@@ -578,16 +1203,15 @@ function stepHardwareTwin(dt) {
         cellConf[idx] = 1 / (1 + Math.exp(-maxLo));
       }
       state.kalmanCellIdx = idx;
-      updateVoxelVisual(idx);
-      dirty = true;
     }
   }
 
+  refreshSmoothedCells(touchedBatch);
+
   if (state.kalmanCellIdx >= 0) {
     state.kalmanHistoryH.copyWithin(0, 1);
-    state.kalmanHistoryH[79] = cellHeight[state.kalmanCellIdx];
+    state.kalmanHistoryH[79] = cellHeightRaw[state.kalmanCellIdx];
   }
-  if (dirty && !importedPlyMesh) flushVoxels();
 }
 
 // ============================================================================
@@ -615,14 +1239,14 @@ setInterval(() => pushCommandToBridge(0), 100);
 
 function ingestLuckfoxVoxelDeltas(cells) {
   if (!Array.isArray(cells) || !cells.length || importedPlyMesh) return;
-  let dirty = false;
+  const touchedBatch = beginMapTouchBatch();
   for (const [gx, gy, h, cls, rough] of cells) {
     const lx = gx - 100, ly = gy - 100;
     if (lx < 0 || lx >= GRID_DIM || ly < 0 || ly >= GRID_DIM) continue;
     const idx = ly * GRID_DIM + lx;
-    if (!cellVisitedTof[idx] && !cellVisitedWheel[idx]) mappedVoxelCount++;
+    markCellMapped(idx);
     cellVisitedTof[idx] = 1;
-    cellHeight[idx] = h;
+    cellHeightRaw[idx] = h;
     cellRoughness[idx] = rough;
     if (cls < 5) {
       if (cellClass[idx] !== cls) {
@@ -632,10 +1256,9 @@ function ingestLuckfoxVoxelDeltas(cells) {
       }
       if (!cellVisitedWheel[idx]) { cellVisitedWheel[idx] = 1; wheelCrossedCount++; }
     }
-    updateVoxelVisual(idx);
-    dirty = true;
+    queueMapCell(touchedBatch, idx);
   }
-  if (dirty) flushVoxels();
+  refreshSmoothedCells(touchedBatch);
 }
 
 function handleBridgeMessage(d) {
@@ -765,7 +1388,11 @@ function switchWorkspace(targetId) {
   });
   $$('.workspace').forEach((w) => w.classList.toggle('active', w.id === targetId));
   $('#mapPanelToggles').style.visibility = targetId === 'view-map' ? 'visible' : 'hidden';
-  if (targetId === 'view-map') requestAnimationFrame(resizeViewport);
+  if (targetId === 'view-map') requestAnimationFrame(() => {
+    resizeViewport();
+    invalidateRender();
+    requestTerrainRebuild(true);
+  });
 }
 $$('.nav-tab').forEach((btn) => btn.addEventListener('click', () => switchWorkspace(btn.dataset.ws)));
 
@@ -785,7 +1412,9 @@ $$('#renderModeSeg button').forEach((btn) => {
     btn.classList.add('active');
     renderColorMode = btn.dataset.rmode;
     cubeMat.wireframe = renderColorMode === 'wire';
+    terrainMaterial.wireframe = renderColorMode === 'wire';
     refreshAllVoxelColors();
+    invalidateRender();
   });
 });
 
@@ -797,13 +1426,44 @@ $('#camTopBtn').addEventListener('click', () => {
   state.followCam = false;
   $('#followCamBtn').classList.remove('active');
   controls.target.set(state.x, state.y, state.z);
-  camera.position.set(state.x, state.y - 0.01, state.z + 4.8);
+  camera.position.set(state.x, state.y - 0.01, state.z + 1.2);
+  invalidateRender();
 });
 $('#camIsoBtn').addEventListener('click', () => {
   controls.target.set(state.x, state.y, state.z + 0.06);
-  camera.position.set(state.x - 1.75, state.y - 2.25, state.z + 1.65);
+  camera.position.set(state.x - 0.42, state.y - 0.54, state.z + 0.40);
+  invalidateRender();
 });
 $('#clearMapBtn').addEventListener('click', clearVoxelMap);
+$('#surfaceViewBtn').addEventListener('click', () => setMapGeometryMode('surface'));
+$('#voxelViewBtn').addEventListener('click', () => setMapGeometryMode('voxels'));
+
+const autoSmoothToggle = $('#autoSmoothToggle');
+const mapSmoothStrength = $('#mapSmoothStrength');
+const mapSmoothValue = $('#mapSmoothValue');
+const mapSmoothStatus = $('#mapSmoothStatus');
+function syncMapSmoothingControls() {
+  autoSmoothToggle.checked = mapSmoothing.enabled;
+  mapSmoothStrength.value = String(mapSmoothing.strength);
+  mapSmoothStrength.disabled = !mapSmoothing.enabled;
+  mapSmoothValue.textContent = `${Math.round(mapSmoothing.strength * 100)}%`;
+  mapSmoothStatus.textContent = mapSmoothing.enabled ? 'ON · BILATERAL MESH' : 'OFF · UNSMOOTHED';
+  mapSmoothStatus.classList.toggle('is-muted', !mapSmoothing.enabled);
+}
+autoSmoothToggle.addEventListener('change', () => {
+  mapSmoothing.enabled = autoSmoothToggle.checked;
+  syncMapSmoothingControls();
+  rebuildSmoothedMap();
+  toast(mapSmoothing.enabled ? 'Live map smoothing enabled' : 'Live map smoothing disabled');
+});
+let smoothingRebuildTimer = 0;
+mapSmoothStrength.addEventListener('input', () => {
+  mapSmoothing.strength = Number(mapSmoothStrength.value);
+  syncMapSmoothingControls();
+  clearTimeout(smoothingRebuildTimer);
+  smoothingRebuildTimer = setTimeout(rebuildSmoothedMap, 180);
+});
+syncMapSmoothingControls();
 
 function setOperatingMode(isMode2) {
   state.mode2Live = isMode2;
@@ -983,32 +1643,86 @@ const resetJoy = () => { joyActive = false; joyX = 0; joyY = 0; joyStick.style.t
 joyPad.addEventListener('pointerup', resetJoy);
 joyPad.addEventListener('pointercancel', resetJoy);
 
-// PLY / CSV
-$('#plyInput').addEventListener('change', (e) => {
+// PLY parsing and normal generation run off the UI thread, so large scans do
+// not freeze camera interaction or live hardware telemetry.
+let plyImportWorker = null;
+let plyImportRequestId = 0;
+const pendingPlyImports = new Map();
+if (typeof Worker !== 'undefined') {
+  try {
+    plyImportWorker = new Worker(new URL('./ply-import-worker.js', import.meta.url), { type: 'module' });
+    plyImportWorker.onmessage = (event) => {
+      const data = event.data || {};
+      pendingPlyImports.delete(data.id);
+      if (data.type === 'error') {
+        console.error('PLY import worker:', data.message);
+        toast(`Failed to load .PLY: ${data.message}`);
+        return;
+      }
+      if (data.type !== 'parsed') return;
+      try {
+        const geometry = new THREE.BufferGeometry();
+        geometry.setAttribute('position', new THREE.BufferAttribute(data.positions, 3));
+        if (data.normals) geometry.setAttribute('normal', new THREE.BufferAttribute(data.normals, 3));
+        if (data.colors) geometry.setAttribute('color', new THREE.BufferAttribute(data.colors, data.colorItemSize, data.colorNormalized));
+        if (data.indices) geometry.setIndex(new THREE.BufferAttribute(data.indices, 1));
+        geometry.boundingSphere = new THREE.Sphere(
+          new THREE.Vector3(...data.bounds.center), data.bounds.radius || 1
+        );
+
+        if (importedPlyMesh) {
+          scene.remove(importedPlyMesh);
+          importedPlyMesh.geometry?.dispose();
+          const oldMaterials = Array.isArray(importedPlyMesh.material) ? importedPlyMesh.material : [importedPlyMesh.material];
+          oldMaterials.filter(Boolean).forEach((material) => material.dispose());
+        }
+        const hasFaces = Boolean(data.indices && data.faceCount > 0);
+        const hasColor = Boolean(data.colors);
+        importedPlyMesh = hasFaces
+          ? new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ vertexColors: hasColor, roughness: 0.7, side: THREE.DoubleSide }))
+          : new THREE.Points(geometry, new THREE.PointsMaterial({ size: 0.04, vertexColors: hasColor }));
+        voxelMesh.visible = false;
+        terrainSurfaceMesh.visible = false;
+        scene.add(importedPlyMesh);
+        controls.target.copy(geometry.boundingSphere.center);
+        invalidateRender();
+        const source = data.fileName || 'map.ply';
+        toast(`Loaded ${source} (${data.vertexCount.toLocaleString()} vertices · ${data.faceCount.toLocaleString()} faces)`);
+      } catch (error) {
+        console.error('PLY geometry assembly failed:', error);
+        toast(`Could not display PLY: ${error.message}`);
+      }
+    };
+    plyImportWorker.onerror = (event) => {
+      pendingPlyImports.clear();
+      console.error('PLY import worker failed:', event.message || event);
+      toast('PLY import worker failed; check that ply-import-worker.js is beside the app files');
+    };
+  } catch (error) {
+    console.warn('PLY import worker could not be created:', error);
+  }
+}
+
+$('#plyInput').addEventListener('change', async (e) => {
   const file = e.target.files?.[0];
   if (!file) return;
-  const reader = new FileReader();
-  reader.onload = (ev) => {
-    try {
-      const geom = new PLYLoader().parse(ev.target.result);
-      geom.computeVertexNormals();
-      if (importedPlyMesh) { scene.remove(importedPlyMesh); importedPlyMesh.geometry.dispose(); }
-      const hasFaces = geom.index !== null && geom.index.count > 0;
-      const hasColor = geom.attributes.color !== undefined;
-      importedPlyMesh = hasFaces
-        ? new THREE.Mesh(geom, new THREE.MeshStandardMaterial({ vertexColors: hasColor, roughness: 0.7, side: THREE.DoubleSide }))
-        : new THREE.Points(geom, new THREE.PointsMaterial({ size: 0.04, vertexColors: hasColor }));
-      voxelMesh.visible = false;
-      scene.add(importedPlyMesh);
-      geom.computeBoundingSphere();
-      if (geom.boundingSphere) controls.target.copy(geom.boundingSphere.center);
-      toast(`Loaded ${file.name} (${geom.attributes.position.count.toLocaleString()} pts)`);
-    } catch (err) {
-      toast(`Failed to load .ply: ${err.message}`);
-    }
-  };
-  reader.readAsArrayBuffer(file);
-  e.target.value = '';
+  if (!plyImportWorker) {
+    toast('Background PLY loading is unavailable in this browser');
+    e.target.value = '';
+    return;
+  }
+  const id = ++plyImportRequestId;
+  try {
+    toast(`Reading ${file.name}…`);
+    const buffer = await file.arrayBuffer();
+    pendingPlyImports.set(id, file.name);
+    plyImportWorker.postMessage({ id, fileName: file.name, buffer }, [buffer]);
+  } catch (error) {
+    pendingPlyImports.delete(id);
+    toast(`Failed to read PLY: ${error.message}`);
+  } finally {
+    e.target.value = '';
+  }
 });
 
 function download(blob, name) {
@@ -1016,31 +1730,93 @@ function download(blob, name) {
   a.href = URL.createObjectURL(blob);
   a.download = name;
   a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  setTimeout(() => URL.revokeObjectURL(a.href), 15000);
+}
+
+let plyExportWorker = null;
+let plyExportPending = false;
+if (typeof Worker !== 'undefined') {
+  try {
+    plyExportWorker = new Worker(new URL('./ply-export-worker.js', import.meta.url), { type: 'module' });
+    plyExportWorker.onmessage = (event) => {
+      const data = event.data || {};
+      plyExportPending = false;
+      if (data.type === 'error') {
+        console.error('PLY export worker:', data.message);
+        toast(`PLY export failed: ${data.message}`);
+        return;
+      }
+      if (data.type !== 'exported') return;
+      download(
+        new Blob([data.header, data.binary], { type: 'application/octet-stream' }),
+        `neuma_smooth_surface_${data.mappedCells}_cells.ply`
+      );
+      toast(`Exported surface · ${data.vertexCount.toLocaleString()} vertices · ${data.faceCount.toLocaleString()} triangles`);
+    };
+    plyExportWorker.onerror = (event) => {
+      plyExportPending = false;
+      console.error('PLY export worker failed:', event.message || event);
+      toast('PLY export worker failed; reload the page and retry');
+    };
+  } catch (error) {
+    console.warn('PLY export worker could not be created:', error);
+  }
 }
 
 function exportMappedPly() {
-  const lines = [];
-  for (let i = 0; i < TOTAL_CELLS; i++) {
-    if (!cellVisitedTof[i] && !cellVisitedWheel[i]) continue;
-    const gx = i % GRID_DIM, gy = Math.floor(i / GRID_DIM);
-    const [r, g, b] = CLASSES[cellClass[i] < 5 ? cellClass[i] : 0].plyRgb;
-    lines.push(`${((gx - ORIGIN_IDX + 0.5) * CELL_SIZE).toFixed(4)} ${((gy - ORIGIN_IDX + 0.5) * CELL_SIZE).toFixed(4)} ${cellHeight[i].toFixed(4)} ${r} ${g} ${b}`);
+  if (!mappedVoxelCount) { toast('Map some cells before exporting'); return; }
+  if (plyExportPending) { toast('A PLY export is already being prepared'); return; }
+  const geometry = terrainSurfaceMesh.geometry;
+  const positions = geometry.getAttribute('position');
+  const normals = geometry.getAttribute('normal');
+  const colors = geometry.getAttribute('color');
+  const index = geometry.getIndex();
+  const vertexCount = positions ? positions.count : 0;
+  const faceCount = index ? Math.floor(index.count / 3) : 0;
+  if (!vertexCount || !faceCount || !normals || !colors) {
+    toast(terrainWorkerBusy || terrainSurfaceDirty
+      ? 'Terrain surface is rebuilding; export again in a moment'
+      : 'Not enough neighbouring map cells to build a surface yet');
+    return;
   }
-  if (!lines.length) { toast('Map some cells before exporting'); return; }
-  const hdr = ['ply', 'format ascii 1.0', `element vertex ${lines.length}`, 'property float x', 'property float y', 'property float z', 'property uchar red', 'property uchar green', 'property uchar blue', 'end_header'].join('\n');
-  download(new Blob([`${hdr}\n${lines.join('\n')}\n`], { type: 'text/plain' }), `neuma_5cm_map_${lines.length}cubes.ply`);
-  toast(`Exported ${lines.length.toLocaleString()} cells to .PLY`);
+
+  if (!plyExportWorker) {
+    toast('This browser does not support background PLY export');
+    return;
+  }
+
+  const requestId = Math.floor(performance.now());
+  const p = positions.array.slice();
+  const n = normals.array.slice();
+  const c = colors.array.slice();
+  const ix = index.array.slice();
+  plyExportPending = true;
+  toast('Preparing binary PLY in background…');
+  try {
+    plyExportWorker.postMessage({
+      type: 'export',
+      id: requestId,
+      positions: p,
+      normals: n,
+      colors: c,
+      indices: ix,
+      mappedCells: mappedVoxelCount,
+    }, [p.buffer, n.buffer, c.buffer, ix.buffer]);
+  } catch (error) {
+    plyExportPending = false;
+    console.error('Could not dispatch PLY export:', error);
+    toast('Could not start background PLY export');
+  }
 }
 $('#exportPlyBtn').addEventListener('click', exportMappedPly);
 $('#expPlyBtn2').addEventListener('click', exportMappedPly);
 
 $('#expCsvBtn').addEventListener('click', () => {
-  const rows = ['grid_x,grid_y,world_x_m,world_y_m,height_m,variance_m2,roughness_g,class_id,confidence'];
-  for (let i = 0; i < TOTAL_CELLS; i++) {
-    if (!cellVisitedTof[i] && !cellVisitedWheel[i]) continue;
+  const rows = ['grid_x,grid_y,world_x_m,world_y_m,filtered_height_m,raw_height_m,variance_m2,roughness_g,class_id,confidence'];
+  for (let n = 0; n < mappedCellIndices.length; n++) {
+    const i = mappedCellIndices[n];
     const gx = i % GRID_DIM, gy = Math.floor(i / GRID_DIM);
-    rows.push([gx, gy, ((gx - ORIGIN_IDX + 0.5) * CELL_SIZE).toFixed(4), ((gy - ORIGIN_IDX + 0.5) * CELL_SIZE).toFixed(4), cellHeight[i].toFixed(4), cellVariance[i].toFixed(5), cellRoughness[i].toFixed(4), cellClass[i], cellConf[i].toFixed(3)].join(','));
+    rows.push([gx, gy, ((gx - ORIGIN_IDX + 0.5) * CELL_SIZE).toFixed(4), ((gy - ORIGIN_IDX + 0.5) * CELL_SIZE).toFixed(4), cellHeight[i].toFixed(4), cellHeightRaw[i].toFixed(4), cellVariance[i].toFixed(5), cellRoughness[i].toFixed(4), cellClass[i], cellConf[i].toFixed(3)].join(','));
   }
   if (rows.length === 1) { toast('Map some cells before exporting'); return; }
   download(new Blob([rows.join('\n')], { type: 'text/csv' }), 'neuma_5cm_grid.csv');
@@ -1058,6 +1834,130 @@ $('#applyLoopClosureBtn').addEventListener('click', (e) => {
   loopClosureApplied = !loopClosureApplied;
   e.currentTarget.classList.toggle('active', loopClosureApplied);
   toast(loopClosureApplied ? 'Loop closure applied' : 'Showing raw odometry loop');
+});
+
+// ============================================================================
+// 7b. REAL ROVER MODEL (.glb / .gltf / .obj / .stl) — falls back to the box rover
+// ============================================================================
+const ROVER_MODEL = {
+  url: './rover.glb',        // drop your export next to index.html with this name
+  lengthM: 0.15,             // real overall length (kit is ~150 mm); a loaded model is scaled to this
+  upAxisX: 90,               // degrees about X: 90 turns a Y-up export into Z-up, 0 if already Z-up
+  yawDeg: 0,                 // extra yaw so the nose points along +X (use [ and ] to fix live)
+};
+let roverRaw = null;         // loaded object, kept so it can be re-fitted
+let roverHolder = null;      // currently mounted, fitted copy
+
+// START_FIT
+function fitIntoRoverFrame(raw, cfg) {
+  // raw -> (up-axis fix) -> holder (yaw + scale) ; then centred on x/y with wheels on z = 0
+  raw.rotation.set(THREE.MathUtils.degToRad(cfg.upAxisX), 0, 0);
+  const holder = new THREE.Group();
+  holder.add(raw);
+  holder.rotation.z = THREE.MathUtils.degToRad(cfg.yawDeg);
+  holder.updateMatrixWorld(true);
+  let box = new THREE.Box3().setFromObject(holder);
+  const size = box.getSize(new THREE.Vector3());
+  const longest = Math.max(size.x, size.y);
+  if (!(longest > 0)) throw new Error('model has no visible geometry');
+  holder.scale.setScalar(cfg.lengthM / longest);
+  holder.updateMatrixWorld(true);
+  box = new THREE.Box3().setFromObject(holder);
+  const c = box.getCenter(new THREE.Vector3());
+  holder.position.set(-c.x, -c.y, -box.min.z);
+  return holder;
+}
+// END_FIT
+
+function disposeImportedModel(root) {
+  if (!root) return;
+  const geometries = new Set();
+  const materials = new Set();
+  const textures = new Set();
+  root.traverse((object) => {
+    if (!object.isMesh) return;
+    if (object.geometry) geometries.add(object.geometry);
+    const list = Array.isArray(object.material) ? object.material : [object.material];
+    for (const material of list) {
+      if (!material) continue;
+      materials.add(material);
+      for (const value of Object.values(material)) {
+        if (value?.isTexture) textures.add(value);
+      }
+    }
+  });
+  geometries.forEach((geometry) => geometry.dispose());
+  materials.forEach((material) => material.dispose());
+  textures.forEach((texture) => texture.dispose());
+}
+
+function mountRoverModel(raw, label) {
+  if (roverHolder) {
+    roverGroup.remove(roverHolder);
+    // Keyboard re-fitting reuses the same source model; only dispose a model
+    // when a genuinely different file replaces it.
+    if (roverRaw && roverRaw !== raw) disposeImportedModel(roverRaw);
+  }
+  roverRaw = raw;
+  roverHolder = fitIntoRoverFrame(raw, ROVER_MODEL);
+  roverGroup.add(roverHolder);
+  proceduralRover.forEach((o) => { o.visible = false; });
+  invalidateRender();
+  if (label) toast(`Rover model: ${label}`);
+}
+
+function loadRoverFromUrl(url, nameHint) {
+  const ext = (nameHint || url).split('?')[0].split('.').pop().toLowerCase();
+  const fallbackMat = () => new THREE.MeshStandardMaterial({ color: 0xdcdcdc, roughness: 0.5, metalness: 0.15 });
+  const done = (obj, label) => {
+    obj.traverse((o) => { if (o.isMesh && !o.material) o.material = fallbackMat(); });
+    mountRoverModel(obj, label);
+    if (String(url).startsWith('blob:')) URL.revokeObjectURL(url);
+  };
+  const fail = (e) => {
+    if (String(url).startsWith('blob:')) URL.revokeObjectURL(url);
+    toast(`Model failed: ${e?.message || e}`);
+  };
+
+  if (ext === 'glb' || ext === 'gltf') {
+    new GLTFLoader().load(url, (g) => done(g.scene, nameHint || url), undefined, fail);
+  } else if (ext === 'obj') {
+    new OBJLoader().load(url, (o) => {
+      o.traverse((m) => { if (m.isMesh && (!m.material || m.material.type === 'MeshPhongMaterial')) m.material = fallbackMat(); });
+      done(o, nameHint || url);
+    }, undefined, fail);
+  } else if (ext === 'stl') {
+    new STLLoader().load(url, (geo) => {
+      geo.computeVertexNormals();
+      done(new THREE.Mesh(geo, fallbackMat()), nameHint || url);
+    }, undefined, fail);
+  } else {
+    fail(new Error(`unsupported file type .${ext}`));
+  }
+}
+
+// Auto-load ./rover.glb if it exists; stay on the box rover otherwise.
+fetch(ROVER_MODEL.url, { method: 'HEAD' })
+  .then((r) => { if (r.ok) loadRoverFromUrl(ROVER_MODEL.url, 'rover.glb'); })
+  .catch(() => {});
+
+$('#modelInput')?.addEventListener('change', (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  loadRoverFromUrl(URL.createObjectURL(file), file.name);
+  e.target.value = '';
+});
+
+// Live orientation fixes: [ ] rotate yaw 90 deg, U cycles the up-axis (90 / -90 / 0)
+window.addEventListener('keydown', (e) => {
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || !roverRaw) return;
+  if (e.key === '[' || e.key === ']') {
+    ROVER_MODEL.yawDeg = (ROVER_MODEL.yawDeg + (e.key === ']' ? 90 : -90) + 360) % 360;
+  } else if (e.key.toLowerCase() === 'u') {
+    ROVER_MODEL.upAxisX = ROVER_MODEL.upAxisX === 90 ? -90 : ROVER_MODEL.upAxisX === -90 ? 0 : 90;
+  } else return;
+  mountRoverModel(roverRaw);
+  toast(`Model yaw ${ROVER_MODEL.yawDeg}° · up-axis ${ROVER_MODEL.upAxisX}°`);
 });
 
 // ============================================================================
@@ -1300,31 +2200,227 @@ function drawEvalView() {
 }
 
 // ============================================================================
-// 9. MAIN LOOP
+// 9. MAIN LOOP — independent simulation, UI and rendering clocks
 // ============================================================================
 let lastTime = performance.now();
-const text = (sel, v) => { $(sel).textContent = v; };
+let lastLoopElapsedMs = 0;
+let lastHudTime = 0;
+let simulationAccumulator = 0;
+const SIM_STEP_MS = 50;       // 20 Hz drive/twin/sensor simulation
+const HUD_STEP_MS = 200;      // 5 Hz DOM and chart refresh
+const BASE_RENDER_INTERVAL_MS = 1000 / DEVICE_PROFILE.renderFps;
+const MAX_RENDER_INTERVAL_MS = 1000 / 30;
+let currentRenderIntervalMs = BASE_RENDER_INTERVAL_MS;
+let slowFrameStreak = 0;
+let fastFrameStreak = 0;
+const hudTextCache = new Map();
+const text = (sel, v) => {
+  let el = hudTextCache.get(sel);
+  if (!el) { el = $(sel); if (el) hudTextCache.set(sel, el); }
+  if (el && el.textContent !== String(v)) el.textContent = String(v);
+};
 const signed = (v, d = 2) => `${v >= 0 ? '+' : ''}${v.toFixed(d)}`;
+
+// Use EXT_disjoint_timer_query_webgl2 when available to observe actual GPU
+// execution time without synchronously waiting for the GPU. Fall back to the
+// CPU-side renderer submission time on browsers that do not expose the extension.
+const glContext = renderer.getContext();
+let gpuTimerExt = null;
+let pendingGpuQuery = null;
+let lastGpuRenderMs = 0;
+let lastGpuSampleAt = 0;
+let renderSampleCounter = 0;
+let bestRafIntervalMs = Infinity;
+try {
+  if (typeof glContext.beginQuery === 'function') {
+    gpuTimerExt = glContext.getExtension('EXT_disjoint_timer_query_webgl2');
+  }
+} catch (_) {
+  gpuTimerExt = null;
+}
+
+function pollGpuTimer(now) {
+  if (!gpuTimerExt || !pendingGpuQuery) return;
+  try {
+    if (glContext.getParameter(gpuTimerExt.GPU_DISJOINT_EXT)) {
+      glContext.deleteQuery(pendingGpuQuery);
+      pendingGpuQuery = null;
+      return;
+    }
+    if (glContext.getQueryParameter(pendingGpuQuery, glContext.QUERY_RESULT_AVAILABLE)) {
+      lastGpuRenderMs = glContext.getQueryParameter(pendingGpuQuery, glContext.QUERY_RESULT) / 1e6;
+      lastGpuSampleAt = now;
+      glContext.deleteQuery(pendingGpuQuery);
+      pendingGpuQuery = null;
+    }
+  } catch (error) {
+    try { if (pendingGpuQuery) glContext.deleteQuery(pendingGpuQuery); } catch (_) {}
+    pendingGpuQuery = null;
+    gpuTimerExt = null;
+    console.debug('GPU timer queries unavailable; using CPU timing.', error);
+  }
+}
+
+function setAdaptivePixelRatio(nextRatio) {
+  const current = renderer.getPixelRatio();
+  const bounded = clamp(nextRatio, DEVICE_PROFILE.minPixelRatio, preferredPixelRatio);
+  if (Math.abs(bounded - current) < 0.035) return false;
+  renderer.setPixelRatio(bounded);
+  // setPixelRatio reapplies the renderer's last logical size; no full layout
+  // measurement is necessary here.
+  invalidateRender();
+  return true;
+}
+
+function adaptRenderQuality(renderCostMs, now, elapsedMs) {
+  const hasFreshGpuSample = gpuTimerExt && (now - lastGpuSampleAt) < 1500;
+  const measuredCost = hasFreshGpuSample ? Math.max(renderCostMs, lastGpuRenderMs) : renderCostMs;
+  const budget = currentRenderIntervalMs;
+  // Account for the monitor's actual RAF cadence: a 30 Hz display is not a
+  // slow 60 Hz display, while missed callbacks on a 60/120 Hz display are.
+  const callbackBudget = Math.max(budget, Number.isFinite(bestRafIntervalMs) ? bestRafIntervalMs : budget);
+  const missedCallbacks = elapsedMs > callbackBudget * 1.7;
+  if (measuredCost > budget * 0.82 || missedCallbacks) {
+    slowFrameStreak++;
+    fastFrameStreak = 0;
+  } else if (!missedCallbacks && measuredCost > 0 && measuredCost < budget * 0.48) {
+    fastFrameStreak++;
+    slowFrameStreak = Math.max(0, slowFrameStreak - 1);
+  } else {
+    slowFrameStreak = Math.max(0, slowFrameStreak - 1);
+    fastFrameStreak = 0;
+  }
+
+  // First preserve cadence by reducing only render resolution in small steps.
+  // If the GPU is still overloaded at the minimum scale, lower the frame cap.
+  if (slowFrameStreak >= 6) {
+    const currentRatio = renderer.getPixelRatio();
+    if (currentRatio > DEVICE_PROFILE.minPixelRatio + 0.04) {
+      setAdaptivePixelRatio(currentRatio - 0.10);
+    } else if (currentRenderIntervalMs < MAX_RENDER_INTERVAL_MS - 0.5) {
+      const currentFps = 1000 / currentRenderIntervalMs;
+      const nextFps = currentFps > 50 ? 45 : 30;
+      currentRenderIntervalMs = 1000 / nextFps;
+    } else if (currentRatio > 0.70) {
+      setAdaptivePixelRatio(0.70);
+    }
+    slowFrameStreak = 0;
+    fastFrameStreak = 0;
+  }
+
+  // Hysteresis-based recovery prevents quality from oscillating around a
+  // threshold. Restore frame cadence first, then restore pixel density.
+  if (fastFrameStreak >= 300) {
+    if (currentRenderIntervalMs > BASE_RENDER_INTERVAL_MS + 0.5) {
+      currentRenderIntervalMs = Math.max(BASE_RENDER_INTERVAL_MS, currentRenderIntervalMs - 2.5);
+    } else if (renderer.getPixelRatio() < preferredPixelRatio - 0.03) {
+      setAdaptivePixelRatio(renderer.getPixelRatio() + 0.05);
+    }
+    fastFrameStreak = 0;
+  }
+}
+
+function renderScene(now) {
+  let query = null;
+  renderSampleCounter++;
+  if (gpuTimerExt && !pendingGpuQuery && renderSampleCounter % 6 === 0) {
+    try {
+      query = glContext.createQuery();
+      glContext.beginQuery(gpuTimerExt.TIME_ELAPSED_EXT, query);
+    } catch (_) {
+      if (query) glContext.deleteQuery(query);
+      query = null;
+      gpuTimerExt = null;
+    }
+  }
+
+  const renderStarted = performance.now();
+  try {
+    renderer.render(scene, camera);
+  } finally {
+    if (query) {
+      try {
+        glContext.endQuery(gpuTimerExt.TIME_ELAPSED_EXT);
+        pendingGpuQuery = query;
+      } catch (_) {
+        try { glContext.deleteQuery(query); } catch (_) {}
+        gpuTimerExt = null;
+      }
+    }
+  }
+  const cpuRenderCost = performance.now() - renderStarted;
+  adaptRenderQuality(cpuRenderCost, now, lastLoopElapsedMs);
+  sceneNeedsRender = false;
+  lastRenderTime = now;
+}
 
 function animate(now) {
   requestAnimationFrame(animate);
-  const dt = Math.min(0.05, (now - lastTime) * 0.001);
+  const elapsedMs = clamp(now - lastTime, 0, 150);
   lastTime = now;
+  lastLoopElapsedMs = elapsedMs;
+  if (!document.hidden && elapsedMs > 1 && elapsedMs < 80) bestRafIntervalMs = Math.min(bestRafIntervalMs, elapsedMs);
+  pollGpuTimer(now);
 
-  try {
-    computeWheelCommands(dt);
-    if (!state.wsConnected || !state.liveTelemetrySeen) stepHardwareTwin(dt);
-    else if (state.runState === 1) state.runElapsedSec += dt;
-
-    if ($('#view-map').classList.contains('active')) {
-      controls.update();
-      renderer.render(scene, camera);
+  simulationAccumulator = Math.min(simulationAccumulator + elapsedMs, SIM_STEP_MS * 3);
+  while (simulationAccumulator >= SIM_STEP_MS) {
+    const dt = SIM_STEP_MS * 0.001;
+    simulationAccumulator -= SIM_STEP_MS;
+    try {
+      computeWheelCommands(dt);
+      if (!state.wsConnected || !state.liveTelemetrySeen) stepHardwareTwin(dt);
+      else if (state.runState === 1) state.runElapsedSec += dt;
+      updateKitAnimation(dt);
+    } catch (err) {
+      console.error('simulation step error', err);
+      break;
     }
+  }
+
+  const mapIsActive = $('#view-map').classList.contains('active');
+  if (mapIsActive && !document.hidden) {
+    if (mappedVoxelCount > 0 && terrainSurfaceDirty && !terrainWorkerBusy && !importedPlyMesh) {
+      requestTerrainRebuild();
+    }
+
+    // Update damping even if the scene is otherwise idle. OrbitControls returns
+    // true while its damped camera transform is still changing.
+    let controlsChanged = false;
+    try { controlsChanged = controls.update() === true; } catch (_) {}
+    if (controlsChanged) invalidateRender();
+
+    const sceneAnimated = state.runState === 1 &&
+      (Math.abs(state.vLeft) + Math.abs(state.vRight) > 0.002 || Math.abs(state.yawRateGz) > 0.005);
+    const renderDue = (now - lastRenderTime) >= currentRenderIntervalMs;
+    if (renderDue && (sceneNeedsRender || sceneAnimated || controlsChanged)) {
+      try {
+        renderScene(now);
+      } catch (err) {
+        console.error('render error', err);
+        sceneNeedsRender = true;
+      }
+    }
+  }
+
+  if (!document.hidden && now - lastHudTime >= HUD_STEP_MS) {
     updateHud();
-  } catch (err) {
-    console.error('frame error', err);
+    lastHudTime = now;
   }
 }
+
+document.addEventListener('visibilitychange', () => {
+  lastTime = performance.now();
+  lastRenderTime = 0;
+  if (!document.hidden) invalidateRender();
+});
+canvasEl.addEventListener('webglcontextlost', (event) => {
+  event.preventDefault();
+  toast('3D graphics paused — waiting for WebGL context recovery');
+});
+canvasEl.addEventListener('webglcontextrestored', () => {
+  invalidateRender();
+  toast('3D graphics context restored');
+});
 
 function updateHud() {
   const is4wd = state.numWheels === 4;

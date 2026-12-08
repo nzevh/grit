@@ -69,7 +69,9 @@
           </button>
         </div>
         <button class="btn-ghost" id="clearMapBtn">Clear</button>
-        <button class="btn-ghost" id="exportPlyBtn">Export .PLY</button>
+        <button class="btn-ghost" id="exportPlyBtn">Export mesh .PLY</button>
+        <label class="btn-ghost" for="modelInput" title="Load rover model (.glb, .obj, .stl)">Rover model</label>
+        <input type="file" id="modelInput" accept=".glb,.gltf,.obj,.stl" hidden />
         <label class="btn-solid" for="plyInput">Load .PLY</label>
         <input type="file" id="plyInput" accept=".ply" hidden />
       </div>
@@ -130,6 +132,8 @@
                 <button data-rmode="wire">Wire</button>
               </div>
               <div class="cam-controls">
+                <button class="chip-btn active" id="surfaceViewBtn" title="Render a continuous smoothed terrain mesh">Surface</button>
+                <button class="chip-btn" id="voxelViewBtn" title="Show the original 5 cm voxel columns">5 cm cubes</button>
                 <button class="chip-btn active" id="followCamBtn">Follow</button>
                 <button class="chip-btn" id="camTopBtn">Top</button>
                 <button class="chip-btn" id="camIsoBtn">Iso</button>
@@ -227,6 +231,19 @@
                 <input type="range" id="speedSetpointSlider" min="0.15" max="0.80" step="0.05" value="0.35" aria-label="Target speed" />
                 <span class="speed-readout" id="speedSetpointVal">0.35 m/s</span>
               </div>
+              <div class="map-smooth-row" role="group" aria-label="Live map smoothing">
+                <label class="smooth-toggle" for="autoSmoothToggle">
+                  <input type="checkbox" id="autoSmoothToggle" checked />
+                  <span class="smooth-switch-visual" aria-hidden="true"></span>
+                  <span class="smooth-toggle-label">Auto smooth</span>
+                </label>
+                <div class="smooth-strength">
+                  <label for="mapSmoothStrength">SMOOTH</label>
+                  <input type="range" id="mapSmoothStrength" min="0" max="1" step="0.05" value="0.80" aria-label="Map smoothing strength" />
+                  <output id="mapSmoothValue" for="mapSmoothStrength">80%</output>
+                </div>
+                <span class="smooth-status mono" id="mapSmoothStatus">ON · BILATERAL + SURFACE</span>
+              </div>
             </div>
 
             <div class="dock-section">
@@ -318,7 +335,7 @@
           <article class="card">
             <div class="card-header"><h3>Export</h3><span class="badge">PLY / CSV</span></div>
             <div class="export-stack">
-              <button class="btn-solid full" id="expPlyBtn2">Download 5 cm voxel .PLY</button>
+              <button class="btn-solid full" id="expPlyBtn2">Download smooth terrain .PLY</button>
               <button class="btn-ghost full" id="expCsvBtn">Download 5 cm grid .CSV</button>
               <p class="helper-copy">Mode 1 recordings save to <code>ml_suite/dataset_npz/&lt;loc&gt;/&lt;surface&gt;/</code> with 2 kHz accel, gyro &omega;z, wheel speeds, INA226 current and steering targets.</p>
             </div>
