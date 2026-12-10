@@ -56,14 +56,20 @@ The unverified ToF forward offset (80 vs 85 mm) remains unchanged pending measur
 - Browser explicit arm request and STOP on focus loss/reconnect;
   no simulation stepping while connected to a bridge without telemetry.
 
+## Follow-up fixes
+- ICM42688, INA226, MMC5983MA and US100 initialization failures now propagate; IMU interrupt timestamp is read atomically, raw batches/DSP reset on detected gaps, and source geometry ranges are checked at compile time.
+- Mapper validates finite and monotonic poses/class results; class evidence is fused once at its timestamp, not repeatedly every pose; correction preserves live history/drift. Coalesce pending map deltas and count overflows; send actual variance, confidence and flags as appended fields (old consumers can still read the first five).
+- Terrain worker uses 32-bit indices and no longer subtracts 8 mm from exported mesh height. PLY worker uses a pinned CDN ESM URL to avoid a bare module specifier (browser/network verification pending).
+- RKNN converter rejects absent calibration files/empty list and checks accuracy-analysis result. Exact input scale/zero point still require target metadata.
+
 ## Remaining review / next changes requiring measured data or design decisions
 | Area | Refinement and acceptance criteria |
 |---|---|
 | Physical safety | Independent motor-power isolation; measure stop latency, test held/bouncing button, brownout, power cycle, watchdog, network loss and rearm with wheels lifted. No software-only emergency-stop certification. |
 | Command security | Agree provisioned per-device authentication, monotonic sequence/nonce, explicit controller ownership, acknowledgement/status and replay rejection. Current UDP protocol cannot prove sender identity. |
 | ESP32 drivers | Target build with pinned ESP-IDF; verify PCNT rollover, PWM reversal behavior, I2C sensor dropout, SPI ToF initialization, IMU FIFO timing and 2 kHz gap handling. Check real IMU motion during gyro calibration; measure task jitter and power. |
-| Mapping | Timestamp-aligned one-time classification fusion, robust interpolation, bounded history and dirty-cell coalescing/full snapshot recovery. Current dashboard crops center 10m of daemon 20m grid; agree memory budget before expansion. Export raw vs corrected separately; loop closure requires measured endpoint or independent landmark, never assumed on shutdown. |
-| Dashboard | Separate synthetic evaluation/FFT/CPU data from real metrics; explicit stale/unknown display, UI integration tests, imported PLY worker module resolution, offline dependency bundling, full map flags and confidence, 32-bit indices when extending grid. |
+| Mapping | Validate timestamp alignment on hardware; bounded history and full snapshot recovery remain. Dirty-cell coalescing implemented, packet loss still possible. Current dashboard crops center 10m of daemon 20m grid; agree memory budget before expansion. Export raw vs corrected separately; loop closure requires measured endpoint or independent landmark, never assumed on shutdown. |
+| Dashboard | Separate synthetic evaluation/FFT/CPU data from real metrics; explicit stale/unknown display, UI integration tests, browser verify PLY import, offline dependency bundling, complete map flags/obstacle rendering and full-grid display. |
 | Training | Collect real disjoint runs and held-out locations; reject gap-crossing windows and reset filter across gaps; audit group splits and preprocessing on actual data. No accuracy claims until real dataset. |
 | RKNN | Runtime now checks input quantization metadata; converter must export actual scale/zero point from supported target API and regenerate firmware calibration. Validate exact tensor layout/stride, target inference, output and latency on Pico Pro; mock is not evidence of NPU accuracy. |
 | Build/deploy | Add CI for native build, ESP-IDF build, protocol fixtures and dashboard tests; test start script, packaging, storage and safe updates on device. |

@@ -47,10 +47,7 @@ TerrainMapper::TerrainMapper(const MapperConfig& cfg)
 }
 
 void TerrainMapper::pushDirtyCell(int gx, int gy, const GridCell& c) {
-    if (dirty_cells_.size() >= 512) {
-        dirty_cells_.pop_front();
-    }
-    dirty_cells_.push_back(CellDelta{
+    CellDelta delta{
         .gx             = static_cast<uint16_t>(gx),
         .gy             = static_cast<uint16_t>(gy),
         .height_m       = c.height_m,
@@ -59,7 +56,18 @@ void TerrainMapper::pushDirtyCell(int gx, int gy, const GridCell& c) {
         .dominant_class = c.dominant_class,
         .confidence_pct = c.confidence_pct,
         .flags          = c.flags
-    });
+    };
+    for (auto& pending : dirty_cells_) {
+        if (pending.gx == gx && pending.gy == gy) {
+            pending = delta;
+            return;
+        }
+    }
+    if (dirty_cells_.size() >= 512) {
+        dirty_cells_.pop_front();
+        ++dirty_drops_;
+    }
+    dirty_cells_.push_back(delta);
 }
 
 std::vector<CellDelta> TerrainMapper::popDirtyCells(size_t max_count) {
@@ -76,6 +84,10 @@ std::vector<CellDelta> TerrainMapper::popDirtyCells(size_t max_count) {
 
 void TerrainMapper::ingestPose(const PosePayload& pose) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!std::isfinite(pose.x) || !std::isfinite(pose.y) || !std::isfinite(pose.z) ||
+        !std::isfinite(pose.yaw) || !std::isfinite(pose.pitch) || !std::isfinite(pose.roll) ||
+        !std::isfinite(pose.speed) || !std::isfinite(pose.slip_score)) return;
+    if (!pose_ring_.empty() && pose.timestamp_us <= pose_ring_.back().timestamp_us) return;
     PosePayload p = pose;
     p.z += z_drift_offset_m_;
 
@@ -85,16 +97,22 @@ void TerrainMapper::ingestPose(const PosePayload& pose) {
     }
     all_poses_.push_back(p);
 
-    if (has_class_) {
-        fuseWheelLayer(p, latest_class_, raw_grid_, true);
-    }
+    // Geometry is updated per pose, classification evidence once per window.
+    ClassificationEvent no_class{};
+    fuseWheelLayer(p, no_class, raw_grid_, true);
 }
 
 void TerrainMapper::ingestClassification(const ClassificationEvent& ev) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (ev.class_id >= 5 || !std::isfinite(ev.confidence) || ev.confidence < 0 || ev.confidence > 1 ||
+        !std::isfinite(ev.vibration_rms_g) ||
+        (has_class_ && ev.timestamp_us <= latest_class_.timestamp_us)) return;
+    for (float prob : ev.probs) if (!std::isfinite(prob) || prob < 0 || prob > 1) return;
     latest_class_ = ev;
     has_class_ = true;
     all_classes_.push_back(ev);
+    PosePayload pose{};
+    if (interpolatePose(ev.timestamp_us, pose)) fuseWheelLayer(pose, ev, raw_grid_, true);
 }
 
 void TerrainMapper::ingestTofAndUltrasonic(const TofPayload& tof) {
@@ -111,10 +129,12 @@ void TerrainMapper::ingestTofAndUltrasonic(const TofPayload& tof) {
 bool TerrainMapper::interpolatePose(uint64_t timestamp_us, PosePayload& out_pose) const {
     if (pose_ring_.empty()) return false;
     if (timestamp_us <= pose_ring_.front().timestamp_us) {
+        if (pose_ring_.front().timestamp_us - timestamp_us > 50000) return false;
         out_pose = pose_ring_.front();
         return true;
     }
     if (timestamp_us >= pose_ring_.back().timestamp_us) {
+        if (timestamp_us - pose_ring_.back().timestamp_us > 50000) return false;
         out_pose = pose_ring_.back();
         return true;
     }
@@ -236,16 +256,16 @@ void TerrainMapper::fuseWheelLayer(const PosePayload& pose, const Classification
 
         if ((cell.flags & kFlagVisitedTof) && !std::isnan(cell.height_m) && cell.variance_m2 < 0.005f) {
             float z_err = cell.height_m - pose.z;
-            z_drift_offset_m_ += 0.02f * z_err;
+            if (record_dirty && cls.confidence == 0) z_drift_offset_m_ += 0.02f * z_err;
         } else if (std::isnan(cell.height_m)) {
             cell.height_m    = pose.z;
             cell.variance_m2 = 0.0025f;
             if (record_dirty) mapped_cell_count_++;
         }
 
-        if (cell.roughness_g == 0.0f) {
+        if (cls.confidence > 0 && cell.roughness_g == 0.0f) {
             cell.roughness_g = cls.vibration_rms_g;
-        } else {
+        } else if (cls.confidence > 0) {
             cell.roughness_g = 0.3f * cls.vibration_rms_g + 0.7f * cell.roughness_g;
         }
 
@@ -303,14 +323,15 @@ void TerrainMapper::applyReturnToStartCorrection(float target_end_x, float targe
               << "m, dy=" << err_y << "m, dz=" << err_z
               << "m (3D norm=" << std::sqrt(err_x * err_x + err_y * err_y + err_z * err_z) << "m)\n";
 
-    pose_ring_.clear();
+    const auto saved_pose_ring = pose_ring_;
+    const float saved_z_drift = z_drift_offset_m_;
     corrected_grid_.assign(kGridDim * kGridDim, GridCell{});
 
     const uint64_t t_start = all_poses_.front().timestamp_us;
     const double t_span = static_cast<double>(last.timestamp_us - t_start);
     if (t_span <= 0.0) return;
+    pose_ring_.clear();
 
-    size_t cls_idx = 0;
     for (const auto& raw_p : all_poses_) {
         float frac = static_cast<float>((raw_p.timestamp_us - t_start) / t_span);
         PosePayload cp = raw_p;
@@ -319,13 +340,12 @@ void TerrainMapper::applyReturnToStartCorrection(float target_end_x, float targe
         cp.z -= frac * err_z;
         pose_ring_.push_back(cp);
 
-        while (cls_idx + 1 < all_classes_.size() &&
-               all_classes_[cls_idx + 1].timestamp_us <= cp.timestamp_us) {
-            cls_idx++;
-        }
-        if (!all_classes_.empty()) {
-            fuseWheelLayer(cp, all_classes_[cls_idx], corrected_grid_, false);
-        }
+        fuseWheelLayer(cp, ClassificationEvent{}, corrected_grid_, false);
+    }
+
+    for (const auto& ev : all_classes_) {
+        PosePayload interp{};
+        if (interpolatePose(ev.timestamp_us, interp)) fuseWheelLayer(interp, ev, corrected_grid_, false);
     }
 
     for (const auto& tof : all_tofs_) {
@@ -335,6 +355,8 @@ void TerrainMapper::applyReturnToStartCorrection(float target_end_x, float targe
         }
     }
     detectStepsAndObstacles(corrected_grid_);
+    pose_ring_ = saved_pose_ring;
+    z_drift_offset_m_ = saved_z_drift;
 }
 
 bool TerrainMapper::exportPlyAndCsv(const std::string& base_path, bool use_corrected) {

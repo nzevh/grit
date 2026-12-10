@@ -197,12 +197,19 @@ static void dsp_task(void* arg) {
     g_calibration_ready.store(cal_samples > 100 || !cfg::kEnableImu);
     size_t hop_idx = 0;
     size_t raw_idx = 0;
+    uint64_t prev_sample_ts = 0;
     constexpr float kInvAccelScale = 32768.0f / 16.0f;
     constexpr float kInvGyroScale  = (32768.0f / 2000.0f) * (180.0f / 3.14159265358979323846f);
 
     while (true) {
         ImuSample s{};
         while (g_imu_ring.pop(s)) {
+            // A discontinuity is not a contiguous 2 kHz training batch.
+            if (prev_sample_ts && (s.timestamp_us <= prev_sample_ts || s.timestamp_us - prev_sample_ts > 1000)) {
+                raw_idx = hop_idx = 0;
+                g_dsp.init();
+            }
+            prev_sample_ts = s.timestamp_us;
             const float gx_corr = s.gx_rad_s - g_calib.gyro_bias_rad_s[0];
             const float gy_corr = s.gy_rad_s - g_calib.gyro_bias_rad_s[1];
             const float gz_corr = s.gz_rad_s - g_calib.gyro_bias_rad_s[2];

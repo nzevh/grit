@@ -10,10 +10,13 @@ namespace robot {
 static const char* TAG = "ICM42688_I2C0";
 
 static uint8_t s_raw_fifo_copy[512];
-static volatile uint64_t s_isr_timestamp_us = 0;
+static uint64_t s_isr_timestamp_us = 0;
+static portMUX_TYPE s_timestamp_mux = portMUX_INITIALIZER_UNLOCKED;
 
 static void IRAM_ATTR icm_gpio_isr_handler(void* arg) {
+    portENTER_CRITICAL_ISR(&s_timestamp_mux);
     s_isr_timestamp_us = static_cast<uint64_t>(esp_timer_get_time());
+    portEXIT_CRITICAL_ISR(&s_timestamp_mux);
     TaskHandle_t task_handle = static_cast<TaskHandle_t>(arg);
     BaseType_t high_task_woken = pdFALSE;
     if (task_handle) {
@@ -23,7 +26,10 @@ static void IRAM_ATTR icm_gpio_isr_handler(void* arg) {
 }
 
 uint64_t Icm42688Spi::lastIrqTimestampUs() noexcept {
-    return s_isr_timestamp_us;
+    portENTER_CRITICAL(&s_timestamp_mux);
+    const auto timestamp = s_isr_timestamp_us;
+    portEXIT_CRITICAL(&s_timestamp_mux);
+    return timestamp;
 }
 
 esp_err_t Icm42688Spi::writeReg(uint8_t reg_addr, uint8_t val) {
@@ -65,8 +71,8 @@ esp_err_t Icm42688Spi::initDedicatedI2c(i2c_port_num_t port, gpio_num_t sda, gpi
     if (err != ESP_OK) return err;
 
     // Soft reset on Bank 0
-    writeReg(0x76, 0x00);
-    writeReg(0x11, 0x01);
+    if ((err = writeReg(0x76, 0x00)) != ESP_OK) return err;
+    if ((err = writeReg(0x11, 0x01)) != ESP_OK) return err;
     vTaskDelay(pdMS_TO_TICKS(10));
 
     uint8_t who_am_i = 0;
@@ -77,24 +83,24 @@ esp_err_t Icm42688Spi::initDedicatedI2c(i2c_port_num_t port, gpio_num_t sda, gpi
         return ESP_ERR_NOT_FOUND;
     }
 
-    writeReg(0x4F, 0x05); // GYRO_CONFIG0: +/-2000 dps, 2 kHz ODR
-    writeReg(0x50, 0x05); // ACCEL_CONFIG0: +/-16g, 2 kHz ODR
-    writeReg(0x52, 0x11); // GYRO_ACCEL_CONFIG0: ~500 Hz anti-alias filter
+    if ((err = writeReg(0x4F, 0x05)) != ESP_OK) return err; // GYRO_CONFIG0: +/-2000 dps, 2 kHz ODR
+    if ((err = writeReg(0x50, 0x05)) != ESP_OK) return err; // ACCEL_CONFIG0: +/-16g, 2 kHz ODR
+    if ((err = writeReg(0x52, 0x11)) != ESP_OK) return err; // GYRO_ACCEL_CONFIG0: ~500 Hz anti-alias filter
 
     // FIFO_CONFIG: Stream mode, 16-byte Packet 3 (Accel + Gyro + Temp), Watermark = 64 bytes (4 packets = 2 ms)
-    writeReg(0x16, 0x40);
-    writeReg(0x5F, 0x07);
-    writeReg(0x60, 64);
-    writeReg(0x61, 0x00);
+    if ((err = writeReg(0x16, 0x40)) != ESP_OK) return err;
+    if ((err = writeReg(0x5F, 0x07)) != ESP_OK) return err;
+    if ((err = writeReg(0x60, 64)) != ESP_OK) return err;
+    if ((err = writeReg(0x61, 0x00)) != ESP_OK) return err;
 
     // INT1 on GPIO 4: active high, push-pull, pulsed; enable FIFO_THS_INT1
-    writeReg(0x14, 0x03);
-    writeReg(0x63, 0x00);
-    writeReg(0x64, 0x00);
-    writeReg(0x65, 0x04);
+    if ((err = writeReg(0x14, 0x03)) != ESP_OK) return err;
+    if ((err = writeReg(0x63, 0x00)) != ESP_OK) return err;
+    if ((err = writeReg(0x64, 0x00)) != ESP_OK) return err;
+    if ((err = writeReg(0x65, 0x04)) != ESP_OK) return err;
 
     flushFifo();
-    writeReg(0x4E, 0x0F); // PWR_MGMT0: Gyro + Accel Low-Noise Mode
+    if ((err = writeReg(0x4E, 0x0F)) != ESP_OK) return err; // PWR_MGMT0: Gyro + Accel Low-Noise Mode
     vTaskDelay(pdMS_TO_TICKS(50));
 
     gpio_config_t io_conf = {};
@@ -114,9 +120,8 @@ esp_err_t Icm42688Spi::initDedicatedI2c(i2c_port_num_t port, gpio_num_t sda, gpi
 }
 
 esp_err_t Icm42688Spi::drainFifoToRingBuffer(ImuRingBuffer<2048>& ring_buf) {
-    const uint64_t irq_timestamp_us = s_isr_timestamp_us
-        ? s_isr_timestamp_us
-        : static_cast<uint64_t>(esp_timer_get_time());
+    const uint64_t last_irq = lastIrqTimestampUs();
+    const uint64_t irq_timestamp_us = last_irq ? last_irq : static_cast<uint64_t>(esp_timer_get_time());
 
     uint8_t int_status = 0;
     if (readRegs(0x2D, &int_status, 1) != ESP_OK) return ESP_FAIL;
@@ -156,9 +161,11 @@ esp_err_t Icm42688Spi::drainFifoToRingBuffer(ImuRingBuffer<2048>& ring_buf) {
         int16_t gz = static_cast<int16_t>((pkt[11] << 8) | pkt[12]);
         int8_t  t_raw = static_cast<int8_t>(pkt[13]);
 
-        if (ax == -32768 || gx == -32768) continue;
+        if (ax == -32768 || ay == -32768 || az == -32768 || gx == -32768 || gy == -32768 || gz == -32768) continue;
 
-        uint64_t sample_ts = irq_timestamp_us - static_cast<uint64_t>((num_packets - 1 - i) * 500);
+        const uint64_t offset_us = static_cast<uint64_t>((num_packets - 1 - i) * 500);
+        if (irq_timestamp_us < offset_us) continue;
+        uint64_t sample_ts = irq_timestamp_us - offset_us;
 
         ImuSample s{
             .timestamp_us = sample_ts,

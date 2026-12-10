@@ -5,7 +5,6 @@ Project NEUMA - RKNN-Toolkit2 v2.5.0 INT8 Model Converter & Layer Accuracy Analy
 
 import argparse
 import os
-import numpy as np
 from rknn.api import RKNN
 
 
@@ -16,6 +15,16 @@ def main():
     parser.add_argument("--out-rknn", type=str, default="./artifacts/terrain_cnn_rv1106.rknn")
     args = parser.parse_args()
 
+    with open(args.dataset, "r", encoding="utf-8") as f:
+        sample_paths = [line.strip() for line in f if line.strip()]
+    if not sample_paths:
+        raise ValueError("Calibration dataset is empty")
+    if not os.path.isfile(args.onnx):
+        raise FileNotFoundError(args.onnx)
+    missing = [p for p in sample_paths if not os.path.isfile(p)]
+    if missing:
+        raise FileNotFoundError(f"Missing calibration sample: {missing[0]}")
+    os.makedirs(os.path.dirname(os.path.abspath(args.out_rknn)), exist_ok=True)
     rknn = RKNN(verbose=True)
 
     print("--> 1. Configuring RKNN for target_platform='rv1106' (INT8 Quantization)")
@@ -43,12 +52,11 @@ def main():
     if ret != 0:
         raise RuntimeError("rknn.export_rknn failed")
 
-    with open(args.dataset, "r", encoding="utf-8") as f:
-        sample_paths = [line.strip() for line in f if line.strip()]
-
     print("--> 5. Running Per-Layer INT8 Accuracy Analysis (Cosine Similarity & Euclidean Error)...")
     analysis_dir = os.path.join(os.path.dirname(args.out_rknn), "rknn_accuracy_analysis")
-    rknn.accuracy_analysis(inputs=[sample_paths[0]], output_dir=analysis_dir)
+    ret = rknn.accuracy_analysis(inputs=[sample_paths[0]], output_dir=analysis_dir)
+    if ret not in (None, 0):
+        raise RuntimeError("RKNN accuracy analysis failed")
     print(f"[REPORT] Layer-by-layer quantization report saved to: {analysis_dir}")
 
     rknn.release()

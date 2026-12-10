@@ -393,13 +393,17 @@ int main(int argc, char** argv) {
                    << "\"i2c_err\":" << diag_copy.i2c_error_count << ","
                    << "\"sram_b\":" << diag_copy.free_sram_bytes << ","
                    << "\"psram_b\":" << diag_copy.free_psram_bytes << ","
+                   << "\"dirty_drops\":" << mapper.dirtyDrops() << ","
                    << "\"cells\":[";
                 for (size_t i = 0; i < deltas.size(); ++i) {
                     if (i > 0) ss << ",";
                     ss << "[" << deltas[i].gx << "," << deltas[i].gy << ","
                        << safe_num(deltas[i].height_m) << ","
                        << static_cast<int>(deltas[i].dominant_class) << ","
-                       << safe_num(deltas[i].roughness_g) << "]";
+                       << safe_num(deltas[i].roughness_g) << ","
+                       << safe_num(deltas[i].variance_m2) << ","
+                       << static_cast<int>(deltas[i].confidence_pct) << ","
+                       << static_cast<int>(deltas[i].flags) << "]";
                 }
                 ss << "]}";
                 std::string json_str = ss.str();

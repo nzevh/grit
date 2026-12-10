@@ -118,6 +118,9 @@ inline constexpr float    kMotorGearRatio       = 20.0f;   // Output shaft = 13 
 inline constexpr float    kEncoderOutputPpr     = kEncoderMotorPpr * kMotorGearRatio; // 260.0 PPR
 inline constexpr float    kEncoderCountsPerRev  = kEncoderOutputPpr * 4.0f;           // 1040.0 X4 PCNT counts/rev
 inline constexpr float    kMetersPerCount       = (3.14159265358979323846f * kWheelDiameterM) / kEncoderCountsPerRev;
+static_assert(kWheelDiameterM > 0.02f && kWheelDiameterM < 0.25f, "Wheel diameter outside supported range");
+static_assert(kTrackWidthM > 0.02f && kTrackWidthM < 1.0f, "Track width outside supported range");
+static_assert(kEncoderCountsPerRev > 0, "Encoder count must be positive");
 inline constexpr float    kMaxWheelSpeedMps     = 0.80f;
 inline constexpr uint64_t kCmdWatchdogTimeoutUs = 300000ULL;
 inline constexpr float    kCurrentEmaAlpha      = 0.15f;

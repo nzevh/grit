@@ -1,5 +1,5 @@
 /* Parse PLY files away from the UI thread. */
-import { PLYLoader } from 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/loaders/PLYLoader.js';
+import { PLYLoader } from 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/loaders/PLYLoader.js/+esm';
 
 self.onmessage = (event) => {
   const { id, buffer, fileName } = event.data || {};

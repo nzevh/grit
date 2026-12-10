@@ -62,6 +62,7 @@ public:
 
     uint32_t mappedCellCount() const { std::lock_guard<std::mutex> lock(mutex_); return mapped_cell_count_; }
     uint32_t wheelCrossedCount() const { std::lock_guard<std::mutex> lock(mutex_); return wheel_crossed_count_; }
+    uint64_t dirtyDrops() const { std::lock_guard<std::mutex> lock(mutex_); return dirty_drops_; }
     float zDriftOffsetM() const { std::lock_guard<std::mutex> lock(mutex_); return z_drift_offset_m_; }
 
 private:
@@ -74,6 +75,9 @@ private:
     void pushDirtyCell(int gx, int gy, const GridCell& c);
 
     static bool worldToGrid(float wx, float wy, int& gx, int& gy) noexcept {
+        constexpr float extent = kOriginIdx * kCellSizeM;
+        if (!std::isfinite(wx) || !std::isfinite(wy) ||
+            wx < -extent || wx >= extent || wy < -extent || wy >= extent) return false;
         gx = static_cast<int>(std::floor(wx / kCellSizeM)) + kOriginIdx;
         gy = static_cast<int>(std::floor(wy / kCellSizeM)) + kOriginIdx;
         return (gx >= 0 && gx < kGridDim && gy >= 0 && gy < kGridDim);
@@ -88,6 +92,7 @@ private:
     mutable std::mutex mutex_;
     std::deque<PosePayload> pose_ring_;
     std::deque<CellDelta>   dirty_cells_;
+    uint64_t dirty_drops_{0};
     ClassificationEvent     latest_class_{};
     bool has_class_{false};
 

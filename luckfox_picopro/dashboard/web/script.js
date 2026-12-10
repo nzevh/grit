@@ -1241,15 +1241,21 @@ setInterval(() => pushCommandToBridge(0), 100);
 function ingestLuckfoxVoxelDeltas(cells) {
   if (!Array.isArray(cells) || !cells.length || importedPlyMesh) return;
   const touchedBatch = beginMapTouchBatch();
-  for (const [gx, gy, h, cls, rough] of cells) {
+  for (const [gx, gy, h, cls, rough, variance, confidence, flags] of cells) {
     const lx = gx - 100, ly = gy - 100;
     if (lx < 0 || lx >= GRID_DIM || ly < 0 || ly >= GRID_DIM) continue;
     const idx = ly * GRID_DIM + lx;
+    if (!Number.isFinite(h) || !Number.isInteger(gx) || !Number.isInteger(gy)) continue;
     markCellMapped(idx);
-    cellVisitedTof[idx] = 1;
+    cellVisitedTof[idx] = flags === undefined ? 1 : ((flags & 1) ? 1 : 0);
+    if (Number.isFinite(variance) && variance >= 0) cellVariance[idx] = variance;
+    if (Number.isFinite(confidence)) cellConf[idx] = clamp(confidence / 100, 0, 1);
+    if (flags !== undefined && (flags & 2) && !cellVisitedWheel[idx]) {
+      cellVisitedWheel[idx] = 1; wheelCrossedCount++;
+    }
     cellHeightRaw[idx] = h;
-    cellRoughness[idx] = rough;
-    if (cls < 5) {
+    if (Number.isFinite(rough) && rough >= 0) cellRoughness[idx] = rough;
+    if (Number.isInteger(cls) && cls >= 0 && cls < 5) {
       if (cellClass[idx] !== cls) {
         if (cellClass[idx] < 5) classCellCounts[cellClass[idx]] = Math.max(0, classCellCounts[cellClass[idx]] - 1);
         classCellCounts[cls]++;
@@ -1323,6 +1329,10 @@ function handleBridgeMessage(d) {
       updateRover3DAndCamera();
       pushTrailPoint(d.x, d.y, d.z);
       ingestLuckfoxVoxelDeltas(d.cells);
+      if (Number.isFinite(d.dirty_drops) && d.dirty_drops > (state.lastDirtyDrops || 0)) {
+        toast('Live map updates dropped — exported map may contain additional cells');
+        state.lastDirtyDrops = d.dirty_drops;
+      }
       break;
     case 'rec_status':
       state.isRecording = !!d.recording;
