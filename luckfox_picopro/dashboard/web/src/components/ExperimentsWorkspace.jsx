@@ -1,24 +1,25 @@
+import { Region, Surface } from "../missionContext";
 import { Button, Card, CardHeader, Badge, Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from "./ui/primitives.jsx";
 
 export function ExperimentsWorkspace() {
   return (
-    <section className="workspace ws-page" id="view-eval" role="tabpanel" aria-labelledby="tab-eval">
+    <Region as="section" className="workspace ws-page" id="view-eval" role="tabpanel" aria-labelledby="tab-eval">
   <header className="page-head"><span className="eyebrow">Validation</span><h2>Experiments</h2><p>Validation protocols, experimental results and mission exports.</p></header>
   <div className="bento-grid bento-eval">
     <Card className="card plot-card" as="article">
       <CardHeader className="card-header"><h3>Exp 1: confusion matrix (Loc B)</h3><Badge className="badge">6-ch CNN</Badge></CardHeader>
-      <div className="canvas-wrap"><canvas className="plot-canvas" id="plotConfMatrix" /></div>
+      <div className="canvas-wrap"><Surface className="plot-canvas" id="plotConfMatrix" /></div>
     </Card>
     <Card className="card plot-card" as="article">
       <CardHeader className="card-header"><h3>Exp 2: channel ablation</h3><Badge className="badge">Macro-F1</Badge></CardHeader>
-      <div className="canvas-wrap"><canvas className="plot-canvas" id="plotAblation" /></div>
+      <div className="canvas-wrap"><Surface className="plot-canvas" id="plotAblation" /></div>
     </Card>
     <Card className="card plot-card" as="article">
       <CardHeader className="card-header">
         <h3>Exp 5 &amp; 8: loop closure</h3>
         <Button className="chip-btn chip-light" id="applyLoopClosureBtn" disabled type="button">Awaiting measurement</Button>
       </CardHeader>
-      <div className="canvas-wrap"><canvas className="plot-canvas" id="plotLoopClosure" /></div>
+      <div className="canvas-wrap"><Surface className="plot-canvas" id="plotLoopClosure" /></div>
     </Card>
     <Card className="card table-card span-2" as="article">
       <CardHeader className="card-header"><h3>Ten-experiment validation matrix</h3><Badge className="badge">Project NEUMA</Badge></CardHeader>
@@ -121,6 +122,6 @@ export function ExperimentsWorkspace() {
       </div>
     </Card>
   </div>
-</section>
+</Region>
   );
 }

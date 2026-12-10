@@ -1,52 +1,53 @@
-import { Button, Card, CardHeader, Badge, Slider, Switch, NativeSelect, Label, ButtonGroup } from "./ui/primitives.jsx";
+import { Reading, Region, Surface, Legend, Joystick } from "../missionContext";
+import { Button, Card, CardHeader, Badge, Slider, Switch, NativeSelect, Label, ButtonGroup,Meter } from "./ui/primitives.jsx";
 
 export function MapWorkspace() {
   return (
-    <section className="workspace active" id="view-map" role="tabpanel" aria-labelledby="tab-map">
-  <div className="map-layout" id="mapLayout">
+    <Region as="section" className="workspace active" id="view-map" role="tabpanel" aria-labelledby="tab-map">
+  <Region as="div" className="map-layout" id="mapLayout">
     <aside className="sidebar sidebar-left" id="leftSidebar">
       <Card className="card" as="div">
         <CardHeader className="card-header"><h3>Surface Classes</h3><Badge className="badge">5×5 cm</Badge></CardHeader>
-        <div className="legend-list" id="legendRows" />
+        <Legend />
       </Card>
       <Card className="card" as="div">
         <CardHeader className="card-header"><h3>ESP32-S3</h3><Badge className="badge" id="e-drive-layout">4W2D MG310</Badge></CardHeader>
         <div className="kv-list">
-          <div className="kv-item"><span>IMU rate</span><strong id="e-imu-rate">2000 Hz · 0 OVF</strong></div>
-          <div className="kv-item"><span>IMU temp</span><strong id="e-imu-temp">31.4 °C</strong></div>
-          <div className="kv-item"><span>Vibration RMS</span><strong id="e-dsp-rms">0.062 g</strong></div>
+          <div className="kv-item"><span>IMU rate</span><Reading as="strong" id="e-imu-rate">2000 Hz · 0 OVF</Reading></div>
+          <div className="kv-item"><span>IMU temp</span><Reading as="strong" id="e-imu-temp">31.4 °C</Reading></div>
+          <div className="kv-item"><span>Vibration RMS</span><Reading as="strong" id="e-dsp-rms">0.062 g</Reading></div>
         </div>
         <div className="wheel-grid">
-          <div className="wheel-card" id="wc-0">
-            <div className="wheel-card-top"><span>FL / L</span><span id="wc-pwm-0">0%</span></div>
-            <div className="wheel-metric" id="wc-i-0">0.00A · 0.00m/s</div>
-            <div className="wheel-sub" id="wc-p-0">PCNT 0</div>
-          </div>
-          <div className="wheel-card" id="wc-1">
-            <div className="wheel-card-top"><span>FR / R</span><span id="wc-pwm-1">0%</span></div>
-            <div className="wheel-metric" id="wc-i-1">0.00A · 0.00m/s</div>
-            <div className="wheel-sub" id="wc-p-1">PCNT 0</div>
-          </div>
-          <div className="wheel-card inactive" id="wc-2">
-            <div className="wheel-card-top"><span>W3</span><span id="wc-pwm-2">--</span></div>
-            <div className="wheel-metric" id="wc-i-2">Free wheel</div>
-            <div className="wheel-sub" id="wc-p-2">Passive</div>
-          </div>
-          <div className="wheel-card inactive" id="wc-3">
-            <div className="wheel-card-top"><span>W4</span><span id="wc-pwm-3">--</span></div>
-            <div className="wheel-metric" id="wc-i-3">Free wheel</div>
-            <div className="wheel-sub" id="wc-p-3">Passive</div>
-          </div>
+          <Region as="div" className="wheel-card" id="wc-0">
+            <div className="wheel-card-top"><span>FL / L</span><Reading as="span" id="wc-pwm-0">0%</Reading></div>
+            <Reading as="div" className="wheel-metric" id="wc-i-0">0.00A · 0.00m/s</Reading>
+            <Reading as="div" className="wheel-sub" id="wc-p-0">PCNT 0</Reading>
+          </Region>
+          <Region as="div" className="wheel-card" id="wc-1">
+            <div className="wheel-card-top"><span>FR / R</span><Reading as="span" id="wc-pwm-1">0%</Reading></div>
+            <Reading as="div" className="wheel-metric" id="wc-i-1">0.00A · 0.00m/s</Reading>
+            <Reading as="div" className="wheel-sub" id="wc-p-1">PCNT 0</Reading>
+          </Region>
+          <Region as="div" className="wheel-card inactive" id="wc-2">
+            <div className="wheel-card-top"><span>W3</span><Reading as="span" id="wc-pwm-2">--</Reading></div>
+            <Reading as="div" className="wheel-metric" id="wc-i-2">Free wheel</Reading>
+            <Reading as="div" className="wheel-sub" id="wc-p-2">Passive</Reading>
+          </Region>
+          <Region as="div" className="wheel-card inactive" id="wc-3">
+            <div className="wheel-card-top"><span>W4</span><Reading as="span" id="wc-pwm-3">--</Reading></div>
+            <Reading as="div" className="wheel-metric" id="wc-i-3">Free wheel</Reading>
+            <Reading as="div" className="wheel-sub" id="wc-p-3">Passive</Reading>
+          </Region>
         </div>
         <div className="kv-list">
-          <div className="kv-item"><span>Magnetometer</span><strong id="e-mag">46.2 µT</strong></div>
-          <div className="kv-item"><span>I2C errors</span><strong id="e-i2c-err">0</strong></div>
-          <div className="kv-item"><span>SRAM / PSRAM</span><strong id="e-heap">214 KB / 7.8 MB</strong></div>
+          <div className="kv-item"><span>Magnetometer</span><Reading as="strong" id="e-mag">46.2 µT</Reading></div>
+          <div className="kv-item"><span>I2C errors</span><Reading as="strong" id="e-i2c-err">0</Reading></div>
+          <div className="kv-item"><span>SRAM / PSRAM</span><Reading as="strong" id="e-heap">214 KB / 7.8 MB</Reading></div>
         </div>
       </Card>
     </aside>
-    <div className="viewport-center" id="viewportContainer">
-      <canvas id="webgl-canvas" />
+    <Region as="div" className="viewport-center" id="viewportContainer">
+      <Surface id="webgl-canvas" />
       <div className="viewport-toolbar-top">
         <ButtonGroup className="segmented" id="renderModeSeg" role="group" aria-label="Shader mode">
           <Button data-rmode="class" className="active" type="button">Classes</Button>
@@ -63,57 +64,57 @@ export function MapWorkspace() {
           <Button className="chip-btn" id="camIsoBtn" type="button">Iso</Button>
         </div>
       </div>
-      <div className="viewport-hud-badge"><span id="hudCoord">X 0.00m · Y 0.00m · Z 0.00m</span><span className="sep">|</span><span id="hudSteer">STRAIGHT</span></div>
-    </div>
+      <div className="viewport-hud-badge"><Reading as="span" id="hudCoord">X 0.00m · Y 0.00m · Z 0.00m</Reading><span className="sep">|</span><Reading as="span" id="hudSteer">STRAIGHT</Reading></div>
+    </Region>
     <aside className="sidebar sidebar-right" id="rightSidebar">
       <Card className="card" as="div">
         <CardHeader className="card-header"><h3>RV1106 NPU</h3><Badge className="badge">RKNPU2</Badge></CardHeader>
         <div className="pred-banner">
           <div className="prediction-copy">
             <span className="pred-label">SURFACE PREDICTION</span>
-            <div className="pred-main"><strong id="l-npu-pred">0: TILE</strong></div>
+            <div className="pred-main"><Reading as="strong" id="l-npu-pred">0: TILE</Reading></div>
             <span className="pred-caption">Model confidence</span>
           </div>
-          <div className="confidence-ring" id="confidenceRing" data-available="false"><span id="l-npu-conf">—</span></div>
+          <Region as="div" className="confidence-ring" id="confidenceRing" data-available="false"><Reading as="span" id="l-npu-conf">—</Reading></Region>
         </div>
         <div className="kv-list">
-          <div className="kv-item"><span>Latency</span><strong id="l-npu-ms">0.86 ms / win</strong></div>
-          <div className="kv-item"><span>Window → class RTT</span><strong id="l-rtt">2,140 µs</strong></div>
-          <div className="kv-item"><span>COBS frames / drops</span><strong id="l-cobs">0 / 0</strong></div>
-          <div className="kv-item"><span>Cortex-A7</span><strong id="l-cpu">34% · 44 °C</strong></div>
-          <div className="kv-item"><span>RAM free</span><strong id="l-ram">96.4 MB</strong></div>
+          <div className="kv-item"><span>Latency</span><Reading as="strong" id="l-npu-ms">0.86 ms / win</Reading></div>
+          <div className="kv-item"><span>Window → class RTT</span><Reading as="strong" id="l-rtt">2,140 µs</Reading></div>
+          <div className="kv-item"><span>COBS frames / drops</span><Reading as="strong" id="l-cobs">0 / 0</Reading></div>
+          <div className="kv-item"><span>Cortex-A7</span><Reading as="strong" id="l-cpu">34% · 44 °C</Reading></div>
+          <div className="kv-item"><span>RAM free</span><Reading as="strong" id="l-ram">96.4 MB</Reading></div>
         </div>
       </Card>
       <Card className="card" as="div">
         <CardHeader className="card-header"><h3>Pose &amp; Slip</h3><Badge className="badge" id="m-mode-tag">MODE 2</Badge></CardHeader>
         <div className="kv-list">
-          <div className="kv-item"><span>Mapped / wheel cells</span><strong id="m-voxels-pair">0 / 0</strong></div>
-          <div className="kv-item"><span>Position</span><strong id="m-xyz">0.00, 0.00, 0.00 m</strong></div>
-          <div className="kv-item"><span>Roll / Pitch / Yaw</span><strong id="m-rpy">0° / 0° / 0°</strong></div>
-          <div className="kv-item"><span>Wheel speed L / R</span><strong id="m-speed">0.00 / 0.00 m/s</strong></div>
-          <div className="kv-item"><span>Steering ωz</span><strong id="m-steer">+0.00 rad/s</strong></div>
-          <div className="kv-item"><span>Z drift</span><strong id="m-zdrift">+0.000 m</strong></div>
-          <div className="kv-item"><span>Slip score</span><strong id="m-slip">0.03 (LOW)</strong></div>
+          <div className="kv-item"><span>Mapped / wheel cells</span><Reading as="strong" id="m-voxels-pair">0 / 0</Reading></div>
+          <div className="kv-item"><span>Position</span><Reading as="strong" id="m-xyz">0.00, 0.00, 0.00 m</Reading></div>
+          <div className="kv-item"><span>Roll / Pitch / Yaw</span><Reading as="strong" id="m-rpy">0° / 0° / 0°</Reading></div>
+          <div className="kv-item"><span>Wheel speed L / R</span><Reading as="strong" id="m-speed">0.00 / 0.00 m/s</Reading></div>
+          <div className="kv-item"><span>Steering ωz</span><Reading as="strong" id="m-steer">+0.00 rad/s</Reading></div>
+          <div className="kv-item"><span>Z drift</span><Reading as="strong" id="m-zdrift">+0.000 m</Reading></div>
+          <div className="kv-item"><span>Slip score</span><Reading as="strong" id="m-slip">0.03 (LOW)</Reading></div>
         </div>
         <div className="meter-group">
           <div className="meter-row">
-            <div className="meter-head"><span>Yaw residual</span><span id="cue1-val">0.02</span></div>
-            <div className="meter-track"><div className="meter-fill" id="cue1-bar" /></div>
+            <div className="meter-head"><span>Yaw residual</span><Reading as="span" id="cue1-val">0.02</Reading></div>
+            <Meter id="cue1-bar" label="Yaw residual"/>
           </div>
           <div className="meter-row">
-            <div className="meter-head"><span>Current excess</span><span id="cue2-val">0.04</span></div>
-            <div className="meter-track"><div className="meter-fill" id="cue2-bar" /></div>
+            <div className="meter-head"><span>Current excess</span><Reading as="span" id="cue2-val">0.04</Reading></div>
+            <Meter id="cue2-bar" label="Current excess"/>
           </div>
           <div className="meter-row">
-            <div className="meter-head"><span>Vibration vs speed</span><span id="cue3-val">0.03</span></div>
-            <div className="meter-track"><div className="meter-fill" id="cue3-bar" /></div>
+            <div className="meter-head"><span>Vibration vs speed</span><Reading as="span" id="cue3-val">0.03</Reading></div>
+            <Meter id="cue3-bar" label="Vibration vs speed"/>
           </div>
         </div>
       </Card>
     </aside>
     <section className="control-dock" id="controlDock" aria-label="Controls">
       <div className="dock-section">
-        <div className="dock-header"><span>Mode &amp; Safety</span><span className="mono" id="dockTimerLabel">T+00:00:00</span></div>
+        <div className="dock-header"><span>Mode &amp; Safety</span><Reading as="span" className="mono" id="dockTimerLabel">T+00:00:00</Reading></div>
         <ButtonGroup className="btn-group">
           <Button className="ctrl-btn" id="btnMode1" type="button">Mode 1: Log</Button>
           <Button className="ctrl-btn active" id="btnMode2" type="button">Mode 2: Map</Button>
@@ -129,7 +130,7 @@ export function MapWorkspace() {
         </ButtonGroup>
       </div>
       <div className="dock-section dock-section-wide">
-        <div className="dock-header"><span>Mode 1 .NPZ Recorder</span><span className="mono" id="recStatusBadge">IDLE · 0.0k smp</span></div>
+        <div className="dock-header"><span>Mode 1 .NPZ Recorder</span><Reading as="span" className="mono" id="recStatusBadge">IDLE · 0.0k smp</Reading></div>
         <div className="recorder-row">
           <NativeSelect id="selLoc" className="field-select" aria-label="Location"><option value="locA">locA (train)</option><option value="locB">locB (held-out)</option><option value="bench">bench (lifted)</option></NativeSelect>
           <NativeSelect id="selDur" className="field-select" aria-label="Duration" defaultValue="120"><option value="120">120 s</option><option value="60">60 s</option><option value="0">Manual stop (max 1 h)</option></NativeSelect>
@@ -150,31 +151,31 @@ export function MapWorkspace() {
             <Button className="preset-btn" data-spd="0.50" type="button">0.50</Button>
           </div>
           <Slider type="range" id="speedSetpointSlider" min="0.15" max="0.80" step="0.05" aria-label="Target speed" defaultValue="0.35" />
-          <span className="speed-readout" id="speedSetpointVal">0.35 m/s</span>
+          <Reading as="span" className="speed-readout" id="speedSetpointVal">0.35 m/s</Reading>
         </div>
         <div className="map-smooth-row" role="group" aria-label="Live map smoothing">
           <Label className="smooth-toggle" htmlFor="autoSmoothToggle">
             <Switch type="checkbox" id="autoSmoothToggle" defaultChecked />
-            <span className="smooth-switch-visual" aria-hidden="true" />
+
             <span className="smooth-toggle-label">Auto smooth</span>
           </Label>
           <div className="smooth-strength">
             <Label htmlFor="mapSmoothStrength">SMOOTH</Label>
             <Slider type="range" id="mapSmoothStrength" min="0" max="1" step="0.05" aria-label="Map smoothing strength" defaultValue="0.80" />
-            <output id="mapSmoothValue" htmlFor="mapSmoothStrength">80%</output>
+            <Reading as="output" id="mapSmoothValue" htmlFor="mapSmoothStrength">80%</Reading>
           </div>
-          <span className="smooth-status mono" id="mapSmoothStatus">ON · BILATERAL + SURFACE</span>
+          <Reading as="span" className="smooth-status mono" id="mapSmoothStatus">ON · BILATERAL + SURFACE</Reading>
         </div>
       </div>
       <div className="dock-section">
-        <div className="dock-header"><span>Drive (20 Hz)</span><span className="mono" id="steerTelemetryLine">Δv +0.00</span></div>
+        <div className="dock-header"><span>Drive (20 Hz)</span><Reading as="span" className="mono" id="steerTelemetryLine">Δv +0.00</Reading></div>
         <ButtonGroup className="btn-group">
           <Button className="ctrl-btn" id="btnDriveManual" type="button">Manual</Button>
           <Button className="ctrl-btn" id="btnDriveCruise" type="button">Cruise</Button>
           <Button className="ctrl-btn active" id="btnDriveSim" type="button">Sim auto</Button>
         </ButtonGroup>
         <div className="teleop-body">
-          <div className="joy-pad" id="joy-pad" title="Drag to drive"><div className="joy-ring" /><div className="joy-stick" id="joy-stick" /></div>
+          <Joystick><div className="joy-ring" /><Region as="div" className="joy-stick" id="joy-stick" /></Joystick>
           <div className="wasd-wrap">
             <div className="wasd-grid">
               <div />
@@ -189,7 +190,7 @@ export function MapWorkspace() {
         </div>
       </div>
     </section>
-  </div>
-</section>
+  </Region>
+</Region>
   );
 }

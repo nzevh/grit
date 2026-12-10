@@ -8,24 +8,19 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
 import { STLLoader } from 'three/addons/loaders/STLLoader.js';
-import { renderSensorWidgets } from './src/components/SensorWidgets.jsx';
 
 
-const $  = (sel) => document.querySelector(sel);
-const $$ = (sel) => document.querySelectorAll(sel);
-const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
-$('#inpWsUrl').value = `ws://${window.location.hostname || 'localhost'}:8765`;
-
-let toastTimer = null;
-function toast(message) {
-  const el = $('#toast');
-  el.textContent = message;
-  el.classList.add('show');
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove('show'), 3200);
-}
-
+export function createMissionEngine(store) {
+const abort=new AbortController();
+const listen=(target,event,handler)=>target.addEventListener(event,handler,{signal:abort.signal});
+const action=(name,handler)=>store.register(name,handler);
+const get=store.get,set=store.set;
+const text=(selector,value)=>set(selector.replace(/^#/,''),String(value));
+const $=selector=>store.getSurface(selector.replace(/^#/,''));
+const clamp=(v,lo,hi)=>Math.max(lo,Math.min(hi,v));
+let toastTimer;
+function toast(message){text('#toast',message);set('toastVisible',true);set('toastEvent',(get('toastEvent')||0)+1);store.publish();clearTimeout(toastTimer);toastTimer=setTimeout(()=>{set('toastVisible',false);store.publish();},3200);}
 // ============================================================================
 // 1. SURFACE CLASSES (colour is data here, so it stays)
 // ============================================================================
@@ -39,23 +34,13 @@ const CLASSES = [
 
 const UNCLASSIFIED_COLOR = new THREE.Color('#3d3d3d');
 
-$('#legendRows').innerHTML =
-  CLASSES.map((c) => `
-    <div class="leg-row">
-      <div class="leg-left"><i class="sw" style="background:${c.hex}"></i><span>${c.id}: ${c.name}</span></div>
-      <span class="leg-cnt" id="leg-cnt-${c.id}">0</span>
-    </div>`).join('') + `
-    <div class="leg-row">
-      <div class="leg-left"><i class="sw" style="background:#3d3d3d"></i><span>ToF height only</span></div>
-      <span class="leg-cnt" id="leg-cnt-tof">0</span>
-    </div>`;
-
+set('legend',[...CLASSES.map(c=>({id:c.id,name:c.name,color:c.hex})),{id:'tof',name:'ToF height only',color:'#3d3d3d'}]);
 // ============================================================================
 // 2. THREE.JS VIEWPORT + 200x200 INSTANCED VOXEL GRID (5 cm cells)
 // ============================================================================
 const viewportEl = $('#viewportContainer');
 const canvasEl   = $('#webgl-canvas');
-const BG = 0x17201a;
+const BG = 0x202225;
 let lastRenderTime = 0;
 let sceneNeedsRender = true;
 const invalidateRender = () => { sceneNeedsRender = true; };
@@ -114,7 +99,7 @@ keyLight.position.set(5, -6, 9);
 scene.add(keyLight);
 
 // Reference guides only; terrain mapping continues to use 5 cm cells.
-const refGrid = new THREE.GridHelper(10, 100, 0x65916f, 0x34483a);
+const refGrid = new THREE.GridHelper(10, 100, 0x698274, 0x3a4042);
 refGrid.material.toneMapped = false;
 refGrid.rotation.x = Math.PI / 2;
 refGrid.position.z = -0.003;
@@ -546,7 +531,7 @@ function resizeViewport() {
   lastRenderTime = 0;
   invalidateRender();
 }
-new ResizeObserver(resizeViewport).observe(viewportEl);
+const resizeObserver=new ResizeObserver(resizeViewport);resizeObserver.observe(viewportEl);
 resizeViewport();
 
 // ============================================================================
@@ -837,8 +822,7 @@ function setMapGeometryMode(mode) {
   surfaceViewMode = mode === 'voxels' ? 'voxels' : 'surface';
   terrainSurfaceMesh.visible = surfaceViewMode === 'surface' && !importedPlyMesh;
   voxelMesh.visible = surfaceViewMode === 'voxels' && !importedPlyMesh;
-  $('#surfaceViewBtn').classList.toggle('active', surfaceViewMode === 'surface');
-  $('#voxelViewBtn').classList.toggle('active', surfaceViewMode === 'voxels');
+  set('surfaceMode',surfaceViewMode);
   if (surfaceViewMode === 'surface') {
     requestTerrainRebuild(true);
   } else {
@@ -1242,7 +1226,7 @@ function fresh(at) { return performance.now() - at <= DIAG_TIMEOUT_MS; }
 function resetInput() {
   for (const k of Object.keys(keysDown)) keysDown[k] = false;
   joyActive = false; joyX = joyY = 0;
-  $$('.key-cap.pressed').forEach(el => el.classList.remove('pressed'));
+  set('keys',{});set('joy',[0,0]);
 }
 function pushCommandToBridge(clearEstop = 0) {
   sendWsJson({
@@ -1256,17 +1240,17 @@ function pushCommandToBridge(clearEstop = 0) {
     drive_mode: state.driveMode,
   });
 }
-setInterval(() => {
+const commandInterval=setInterval(() => {
   if (state.hardwareSession && state.wsConnected && (!fresh(state.lastDiagAt) || !fresh(state.lastAuthAt))) {
     if (state.runState !== 0) setRunState(0);
-    $('#connText').textContent = 'CONNECTED · ESP32 telemetry stale/unavailable';
+    text('#connText', 'CONNECTED · ESP32 telemetry stale/unavailable');
   }
   pushCommandToBridge(0);
 }, 100);
 
 const overviewTiles = new Map();
 function drawMissionOverview() {
-  if (!$('#overviewModal').classList.contains('open')) return;
+  if(!get('overviewOpen')||!$('#overviewCanvas'))return;
   const canvas = $('#overviewCanvas'), ctx = canvas.getContext('2d');
   ctx.fillStyle = '#101714'; ctx.fillRect(0, 0, canvas.width, canvas.height);
   const tiles = Array.from(overviewTiles.values());
@@ -1363,7 +1347,7 @@ function handleBridgeMessage(d) {
       state.inaMask = d.ina_mask || 0;
       if (state.runState === 1 && !state.armConfirmed) setRunState(0);
       state.liveTelemetrySeen = true;
-      $('#connText').textContent = 'LIVE · ESP32 ' + (['STOPPED', 'RUNNING', 'PAUSED'][d.run_state] || 'UNKNOWN');
+      text('#connText', 'LIVE · ESP32 ' + (['STOPPED', 'RUNNING', 'PAUSED'][d.run_state] || 'UNKNOWN'));
       state.numWheels = d.num_wheels || 2;
       state.battVolts = d.batt_v;
       state.inaAmps = d.ina_amps || [0, 0, 0, 0];
@@ -1456,22 +1440,21 @@ function handleBridgeMessage(d) {
   }
 }
 
-$('#openConnModalBtn').addEventListener('click', () => $('#conn-modal').classList.add('open'));
-$('#closeConnModalBtn').addEventListener('click', () => $('#conn-modal').classList.remove('open'));
-$('#conn-modal').addEventListener('click', (e) => { if (e.target === e.currentTarget) $('#conn-modal').classList.remove('open'); });
-
-$('#disconnectBridgeBtn').addEventListener('click', () => {
+action('openConnModalBtn',()=>set('connectionOpen',true));
+action('closeConnModalBtn',()=>set('connectionOpen',false));
+action('disconnectBridgeBtn', () => {
   if (wsConn) wsConn.close();
-  $('#conn-modal').classList.remove('open');
+  set('connectionOpen',false);
   toast('Disconnected — live map retained, simulation stopped');
 });
 
-$('#connectBridgeBtn').addEventListener('click', () => {
+action('connectBridgeBtn', () => {
   if (!state.hardwareSession && (mappedVoxelCount || importedPlyMesh)) { toast('Clear or export the demo/imported map before connecting to hardware.'); return; }
-  const url = $('#inpWsUrl').value.trim();
+  const url = get('inpWsUrl').trim();
   try { const parsed = new URL(url); if (!['ws:', 'wss:'].includes(parsed.protocol)) throw Error(); }
   catch (_) { toast('Enter a valid ws:// or wss:// bridge URL'); return; }
-  $('#conn-modal').classList.remove('open');
+  set('connectionOpen',false);
+  const token=get('inpWsToken');set('inpWsToken','');setRunState(0);
   try {
     if (wsConn) { setRunState(0); wsConn.close(); }
     const conn = new WebSocket(url);
@@ -1483,8 +1466,7 @@ $('#connectBridgeBtn').addEventListener('click', () => {
       state.bridgeAuthenticated = false;
       state.physicalLatched = true;
       state.lastAuthAt = -Infinity;
-      conn.send(JSON.stringify({type: "authenticate", token: $('#inpWsToken').value}));
-      $('#inpWsToken').value = "";
+      conn.send(JSON.stringify({type: "authenticate", token}));
       state.hardwareSession = true;
       state.lastDiagAt = state.lastPoseAt = state.lastTofAt = state.lastNpuAt = -Infinity;
       state.lastSensorDetailAt = -Infinity; state.sensorDetail = null;
@@ -1492,8 +1474,8 @@ $('#connectBridgeBtn').addEventListener('click', () => {
       state.armConfirmed = false; resetInput();
       for (const arr of [state.histAx,state.histAy,state.histAz,state.histSpeed,state.histCurrent,state.histSteer,state.histPidTarget,state.histPidActual]) arr.fill(0);
       setDriveMode('manual');
-      $('#connDot').classList.add('live');
-      $('#connText').textContent = 'CONNECTED · awaiting hardware telemetry';
+      set('connected',true);
+      text('#connText', 'CONNECTED · awaiting hardware telemetry');
       toast('Bridge connected — drive set to MANUAL');
       pushCommandToBridge(0);
     };
@@ -1506,8 +1488,8 @@ $('#connectBridgeBtn').addEventListener('click', () => {
       state.lastSensorDetailAt = -Infinity; state.sensorDetail = null;
       state.liveTelemetrySeen = false;
       state.isRecording = false;
-      $('#connDot').classList.remove('live', 'rec');
-      $('#connText').textContent = 'DISCONNECTED · map retained';
+      set('connected',false);set('recording',false);
+      text('#connText', 'DISCONNECTED · map retained');
       state.armConfirmed = false; resetInput();
       updateRecUi();
     };
@@ -1524,128 +1506,71 @@ $('#connectBridgeBtn').addEventListener('click', () => {
 // ============================================================================
 // 7. UI HANDLERS
 // ============================================================================
-function switchWorkspace(targetId) {
-  $$('.nav-tab').forEach((b) => {
-    const on = b.dataset.ws === targetId;
-    b.classList.toggle('active', on);
-    b.setAttribute('aria-selected', String(on));
-  });
-  $$('.workspace').forEach((w) => w.classList.toggle('active', w.id === targetId));
-  $('#mapPanelToggles').hidden = targetId !== 'view-map';
-  if (targetId === 'view-map') requestAnimationFrame(() => {
-    resizeViewport();
-    invalidateRender();
-    requestTerrainRebuild(true);
-  });
+function switchWorkspace(targetId){
+  if(!['view-map','view-sensors','view-npu','view-eval'].includes(targetId))return;
+  set('workspace',targetId);
+  if(targetId==='view-map')requestAnimationFrame(()=>{if(!abort.signal.aborted){resizeViewport();invalidateRender();requestTerrainRebuild(true);}});
 }
-$$('.nav-tab').forEach((btn) => btn.addEventListener('click', () => switchWorkspace(btn.dataset.ws)));
-$('#openModelFileBtn').addEventListener('click', () => $('#modelInput').click());
-$('#openPlyFileBtn').addEventListener('click', () => $('#plyInput').click());
-
-const mapLayoutEl = $('#mapLayout');
-function togglePanel(cls, btnSel) {
-  const hidden = mapLayoutEl.classList.toggle(cls);
-  $(btnSel).classList.toggle('active', !hidden);
-  $(btnSel).setAttribute('aria-pressed', String(!hidden));
-  requestAnimationFrame(resizeViewport);
-}
-$('#toggleLeftBtn').addEventListener('click',  () => togglePanel('hide-left',  '#toggleLeftBtn'));
-$('#toggleRightBtn').addEventListener('click', () => togglePanel('hide-right', '#toggleRightBtn'));
-$('#toggleDockBtn').addEventListener('click',  () => togglePanel('hide-dock',  '#toggleDockBtn'));
-
-$$('#renderModeSeg button').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    $$('#renderModeSeg button').forEach((b) => b.classList.remove('active'));
-    btn.classList.add('active');
-    renderColorMode = btn.dataset.rmode;
-    cubeMat.wireframe = renderColorMode === 'wire';
-    terrainMaterial.wireframe = renderColorMode === 'wire';
-    refreshAllVoxelColors();
-    invalidateRender();
-  });
-});
-
-$('#followCamBtn').addEventListener('click', (e) => {
+action('workspace',switchWorkspace);
+function togglePanel(cls){set('panels',{...get('panels'),[cls]:!get('panels')[cls]});requestAnimationFrame(()=>{if(!abort.signal.aborted)resizeViewport();});}
+action('toggleLeftBtn',()=>togglePanel('hide-left'));
+action('toggleRightBtn',()=>togglePanel('hide-right'));
+action('toggleDockBtn',()=>togglePanel('hide-dock'));
+action('renderMode',mode=>{if(!['class','elev','rough','var','wire'].includes(mode))return;renderColorMode=mode;set('renderMode',mode);cubeMat.wireframe=mode==='wire';terrainMaterial.wireframe=mode==='wire';refreshAllVoxelColors();invalidateRender();});
+action('followCamBtn', (e) => {
   state.followCam = !state.followCam;
-  e.currentTarget.classList.toggle('active', state.followCam);
+  set('followCam',state.followCam);
 });
-$('#camTopBtn').addEventListener('click', () => {
+action('camTopBtn', () => {
   state.followCam = false;
-  $('#followCamBtn').classList.remove('active');
+  set('followCam',false);
   controls.target.set(state.x, state.y, state.z);
   camera.position.set(state.x, state.y - 0.01, state.z + 1.2);
   invalidateRender();
 });
-$('#camIsoBtn').addEventListener('click', () => {
+action('camIsoBtn', () => {
   controls.target.set(state.x, state.y, state.z + 0.06);
   camera.position.set(state.x - 0.42, state.y - 0.54, state.z + 0.40);
   invalidateRender();
 });
-$('#clearMapBtn').addEventListener('click', () => {
+action('clearMapBtn', () => {
   if ((mappedVoxelCount || importedPlyMesh) && !window.confirm('Clear the displayed map and trail? Export first to keep a copy.')) return;
   clearVoxelMap();
 });
-$('#missionDiagnostics').addEventListener('click', () => switchWorkspace('view-npu'));
-$('#missionOverview').addEventListener('click', () => { $('#overviewModal').classList.add('open'); drawMissionOverview(); });
-$('#closeOverview').addEventListener('click', () => $('#overviewModal').classList.remove('open'));
-$('#overviewModal').addEventListener('click', e => { if(e.target===e.currentTarget) e.currentTarget.classList.remove('open'); });
-$('#surfaceViewBtn').addEventListener('click', () => setMapGeometryMode('surface'));
-$('#voxelViewBtn').addEventListener('click', () => setMapGeometryMode('voxels'));
+action('missionDiagnostics', () => switchWorkspace('view-npu'));
+action('missionOverview',()=>set('overviewOpen',true));
+action('closeOverview',()=>set('overviewOpen',false));
+action('surfaceViewBtn', () => setMapGeometryMode('surface'));
+action('voxelViewBtn', () => setMapGeometryMode('voxels'));
 
-const autoSmoothToggle = $('#autoSmoothToggle');
-const mapSmoothStrength = $('#mapSmoothStrength');
-const mapSmoothValue = $('#mapSmoothValue');
-const mapSmoothStatus = $('#mapSmoothStatus');
-function syncMapSmoothingControls() {
-  autoSmoothToggle.checked = mapSmoothing.enabled;
-  mapSmoothStrength.value = String(mapSmoothing.strength);
-  mapSmoothStrength.disabled = !mapSmoothing.enabled;
-  mapSmoothValue.textContent = `${Math.round(mapSmoothing.strength * 100)}%`;
-  mapSmoothStatus.textContent = mapSmoothing.enabled ? 'ON · BILATERAL MESH' : 'OFF · UNSMOOTHED';
-  mapSmoothStatus.classList.toggle('is-muted', !mapSmoothing.enabled);
-}
-autoSmoothToggle.addEventListener('change', () => {
-  mapSmoothing.enabled = autoSmoothToggle.checked;
-  syncMapSmoothingControls();
-  rebuildSmoothedMap();
-  toast(mapSmoothing.enabled ? 'Live map smoothing enabled' : 'Live map smoothing disabled');
-});
-let smoothingRebuildTimer = 0;
-mapSmoothStrength.addEventListener('input', () => {
-  mapSmoothing.strength = Number(mapSmoothStrength.value);
-  syncMapSmoothingControls();
-  clearTimeout(smoothingRebuildTimer);
-  smoothingRebuildTimer = setTimeout(rebuildSmoothedMap, 180);
-});
+function syncMapSmoothingControls(){set('smoothEnabled',mapSmoothing.enabled);set('smoothStrength',mapSmoothing.strength);text('#mapSmoothValue',Math.round(mapSmoothing.strength*100)+'%');text('#mapSmoothStatus',mapSmoothing.enabled?'ON · BILATERAL MESH':'OFF · UNSMOOTHED');}
+action('autoSmoothToggle',checked=>{mapSmoothing.enabled=checked===true;syncMapSmoothingControls();rebuildSmoothedMap();toast(mapSmoothing.enabled?'Live map smoothing enabled':'Live map smoothing disabled');});
+let smoothingRebuildTimer=0;
+action('mapSmoothStrength',value=>{if(!Number.isFinite(Number(value)))return;mapSmoothing.strength=clamp(Number(value),0,1);syncMapSmoothingControls();clearTimeout(smoothingRebuildTimer);smoothingRebuildTimer=setTimeout(rebuildSmoothedMap,180);});
 syncMapSmoothingControls();
-
 function setOperatingMode(isMode2) {
   state.mode2Live = isMode2;
-  $('#btnMode1').classList.toggle('active', !isMode2);
-  $('#btnMode2').classList.toggle('active', isMode2);
-  $('#m-mode-tag').textContent = isMode2 ? 'MODE 2' : 'MODE 1';
+  set('mode2',isMode2);
+  text('#m-mode-tag', isMode2 ? 'MODE 2' : 'MODE 1');
   pushCommandToBridge(0);
   toast(isMode2 ? 'Mode 2: live NPU + 5 cm mapping' : 'Mode 1: raw 2 kHz logging');
 }
-$('#btnMode1').addEventListener('click', () => setOperatingMode(false));
-$('#btnMode2').addEventListener('click', () => setOperatingMode(true));
+action('btnMode1', () => setOperatingMode(false));
+action('btnMode2', () => setOperatingMode(true));
 
 function setRunState(rs) {
-  if (rs === 1 && state.hardwareSession && (!state.wsConnected || !fresh(state.lastDiagAt) || !fresh(state.lastAuthAt) || !state.armConfirmed)) {
+  if (rs === 1 && state.hardwareSession && (!state.wsConnected || !fresh(state.lastDiagAt) || !fresh(state.lastAuthAt) || !state.armConfirmed || state.physicalLatched)) {
     toast('Run blocked — fresh telemetry and confirmed arm required'); return;
   }
   if (rs === 0) { state.armConfirmed = false; state.armRequestedAt = -Infinity; resetInput(); }
-  state.runState = rs;
+  state.runState = rs;set('runState',rs);
   if (rs === 0) state.runElapsedSec = 0;
-  $('#btnStateRun').className   = 'ctrl-btn' + (rs === 1 ? ' active' : '');
-  $('#btnStatePause').className = 'ctrl-btn' + (rs === 2 ? ' pause-on' : '');
-  $('#btnStateStop').className  = 'ctrl-btn' + (rs === 0 ? ' stop-on' : '');
   if (rs !== 1) { state.cmdVLeft = 0; state.cmdVRight = 0; }
   pushCommandToBridge(0);
 }
-$('#btnStateRun').addEventListener('click',   () => setRunState(1));
-$('#btnStatePause').addEventListener('click', () => setRunState(2));
-$('#btnStateStop').addEventListener('click',  () => setRunState(0));
+action('btnStateRun', () => setRunState(1));
+action('btnStatePause', () => setRunState(2));
+action('btnStateStop', () => setRunState(0));
 
 function requestSoftwareStop() {
   setRunState(0);
@@ -1654,9 +1579,9 @@ function requestSoftwareStop() {
   pushCommandToBridge(0);
   toast('STOP requested — verify actual rover state');
 }
-$('#btnEstop').addEventListener('click', requestSoftwareStop);
-$('#globalStopBtn').addEventListener('click', requestSoftwareStop);
-$('#btnClearEstop').addEventListener('click', () => {
+action('btnEstop', requestSoftwareStop);
+action('globalStopBtn', requestSoftwareStop);
+action('btnClearEstop', () => {
   if (!state.wsConnected || !fresh(state.lastDiagAt) || !fresh(state.lastAuthAt) || state.physicalLatched) { toast('Authenticated link and physical reset required before requesting arm'); return; }
   resetInput();
   setRunState(2);
@@ -1670,39 +1595,22 @@ function setDriveMode(mode) {
     toast('Sim auto is disabled on real hardware');
     return;
   }
-  state.driveMode = mode;
-  $('#btnDriveManual').className = 'ctrl-btn' + (mode === 'manual' ? ' active' : '');
-  $('#btnDriveCruise').className = 'ctrl-btn' + (mode === 'cruise' ? ' active' : '');
-  $('#btnDriveSim').className    = 'ctrl-btn' + (mode === 'sim'    ? ' active' : '');
+  state.driveMode = mode;set('driveMode',mode);
   if (mode === 'cruise' && !state.wsConnected && state.runState !== 1) setRunState(1);
 }
-$('#btnDriveManual').addEventListener('click', () => setDriveMode('manual'));
-$('#btnDriveCruise').addEventListener('click', () => setDriveMode('cruise'));
-$('#btnDriveSim').addEventListener('click',    () => setDriveMode('sim'));
+action('btnDriveManual', () => setDriveMode('manual'));
+action('btnDriveCruise', () => setDriveMode('cruise'));
+action('btnDriveSim', () => setDriveMode('sim'));
 
-function updateRecUi() {
-  const btn = $('#btnRecToggle'), bdg = $('#recStatusBadge');
-  if (state.isRecording) {
-    btn.className = 'ctrl-btn rec-live';
-    btn.textContent = 'SAVE .NPZ';
-    $('#connDot').classList.add('rec');
-    bdg.textContent = `REC ${state.recElapsedS.toFixed(0)}s · ${(state.recSamples / 1000).toFixed(1)}k · steer ${state.recSteerPct}%`;
-  } else {
-    btn.className = 'ctrl-btn rec-btn';
-    btn.textContent = 'REC .NPZ';
-    $('#connDot').classList.remove('rec');
-    bdg.textContent = `IDLE · ${(state.recSamples / 1000).toFixed(1)}k smp`;
-  }
-}
-
-$('#btnRecToggle').addEventListener('click', () => {
+function updateRecUi(){set('recording',state.isRecording);text('#btnRecToggle',state.isRecording?'SAVE .NPZ':'REC .NPZ');text('#recStatusBadge',state.isRecording?'REC '+state.recElapsedS.toFixed(0)+'s · '+(state.recSamples/1000).toFixed(1)+'k · steer '+state.recSteerPct+'%':'IDLE · '+(state.recSamples/1000).toFixed(1)+'k smp');}
+action('btnRecToggle', () => {
   if (!state.wsConnected) { toast('Connect the bridge first to record .NPZ runs'); return; }
   if (!state.isRecording) {
     if (state.mode2Live) setOperatingMode(false);
     const surfIdx = state.selectedSurfMenu < 5 ? state.selectedSurfMenu : 0;
     const surfKey = CLASSES[surfIdx].key;
-    const loc = $('#selLoc').value;
-    sendWsJson({ type: 'rec_start', surface: surfKey, surface_id: surfIdx, location: loc, target_speed: state.targetSpeed, duration_s: parseInt($('#selDur').value, 10) });
+    const loc = get('selLoc');
+    sendWsJson({ type: 'rec_start', surface: surfKey, surface_id: surfIdx, location: loc, target_speed: state.targetSpeed, duration_s: parseInt(get('selDur'), 10) });
     toast(`Requesting recording ${surfKey} @ ${loc} (${state.targetSpeed.toFixed(2)} m/s)`);
   } else {
     sendWsJson({ type: 'rec_stop_save' });
@@ -1711,101 +1619,25 @@ $('#btnRecToggle').addEventListener('click', () => {
   }
 });
 
-$$('#surfChipGrid .surf-chip').forEach((chip) => {
-  chip.addEventListener('click', () => {
-    $$('#surfChipGrid .surf-chip').forEach((c) => c.classList.remove('active'));
-    chip.classList.add('active');
-    state.selectedSurfMenu = parseInt(chip.dataset.surf, 10);
-    pushCommandToBridge(0);
-  });
+action('selectSurface',value=>{const n=Number(value);if(!Number.isInteger(n)||n<0||n>5)return;state.selectedSurfMenu=n;set('selectedSurface',n);pushCommandToBridge(0);});
+function setTargetSpeed(spd){if(!Number.isFinite(spd))return;state.targetSpeed=clamp(spd,0.15,0.80);set('targetSpeed',state.targetSpeed);text('#speedSetpointVal',state.targetSpeed.toFixed(2)+' m/s');}
+action('speedSetpointSlider',v=>setTargetSpeed(Number(v)));
+// Commands are synchronous and never depend on React scheduling.
+function setKey(key,down){if(!(key in keysDown))return;if(down&&state.driveMode==='sim')setDriveMode('manual');keysDown[key]=down;set('keys',{...keysDown});store.publish();}
+action('key',setKey);
+action('space',()=>setRunState(state.runState===1?2:1));
+listen(window,'keydown',e=>{
+ if(e.target.closest?.('input,select,textarea,[contenteditable=true],[role=slider],[role=switch],[role=tab],[role=dialog]')||get('connectionOpen')||get('overviewOpen'))return;
+ const k=e.key.toLowerCase(),tabs={'1':'view-map','2':'view-sensors','3':'view-npu','4':'view-eval'};
+ if(tabs[k])switchWorkspace(tabs[k]);else if(k==='l')togglePanel('hide-left');else if(k==='r')togglePanel('hide-right');else if(k==='b')togglePanel('hide-dock');
+ else if(k===' '&&!e.target.closest?.('button')){e.preventDefault();if(!e.repeat)setRunState(state.runState===1?2:1);}
+ else if(k==='c')setDriveMode(state.driveMode==='cruise'?'manual':'cruise');else if(k in keysDown)setKey(k,true);store.publish();
 });
-
-function setTargetSpeed(spd) {
-  state.targetSpeed = clamp(spd, 0.15, 0.80);
-  $('#speedSetpointSlider').value = state.targetSpeed.toFixed(2);
-  $('#speedSetpointVal').textContent = `${state.targetSpeed.toFixed(2)} m/s`;
-  $$('.preset-btn').forEach((b) => b.classList.toggle('active', Math.abs(parseFloat(b.dataset.spd) - state.targetSpeed) < 0.01));
-}
-$('#speedSetpointSlider').addEventListener('input', (e) => setTargetSpeed(parseFloat(e.target.value)));
-$$('.preset-btn').forEach((b) => b.addEventListener('click', () => setTargetSpeed(parseFloat(b.dataset.spd))));
-
-// Keyboard
-window.addEventListener('keydown', (e) => {
-  if (e.target.closest?.('input, select, textarea, [contenteditable=true]') || $('.modal-backdrop.open')) return;
-  const k = e.key.toLowerCase();
-  if (k === '1') return switchWorkspace('view-map');
-  if (k === '2') return switchWorkspace('view-sensors');
-  if (k === '3') return switchWorkspace('view-npu');
-  if (k === '4') return switchWorkspace('view-eval');
-  if (k === 'l') return togglePanel('hide-left',  '#toggleLeftBtn');
-  if (k === 'r') return togglePanel('hide-right', '#toggleRightBtn');
-  if (k === 'b') return togglePanel('hide-dock',  '#toggleDockBtn');
-  if (k === ' ') {
-    if (e.target.closest?.('button')) return;
-    e.preventDefault();
-    if (e.repeat) return;
-    setRunState(state.runState === 1 ? 2 : 1);
-    $('.key-cap[data-key="space"]').classList.add('pressed');
-    return;
-  }
-  if (k === 'c') return setDriveMode(state.driveMode === 'cruise' ? 'manual' : 'cruise');
-  if (k in keysDown) {
-    if (state.driveMode === 'sim') setDriveMode('manual');
-    keysDown[k] = true;
-    $(`.key-cap[data-key="${k}"]`)?.classList.add('pressed');
-  }
-});
-window.addEventListener('keyup', (e) => {
-  const k = e.key.toLowerCase();
-  if (k === ' ') $('.key-cap[data-key="space"]').classList.remove('pressed');
-  if (k in keysDown) {
-    keysDown[k] = false;
-    $(`.key-cap[data-key="${k}"]`)?.classList.remove('pressed');
-  }
-});
-
-$$('.key-cap').forEach((cap) => {
-  const k = cap.dataset.key;
-  if (k === 'space') {
-    cap.addEventListener('click', () => setRunState(state.runState === 1 ? 2 : 1));
-    return;
-  }
-  cap.addEventListener('pointerdown', (e) => {
-    e.preventDefault();
-    if (state.driveMode === 'sim') setDriveMode('manual');
-    keysDown[k] = true;
-    cap.classList.add('pressed');
-  });
-  const rel = () => { keysDown[k] = false; cap.classList.remove('pressed'); };
-  cap.addEventListener('pointerup', rel);
-  cap.addEventListener('pointerleave', rel);
-  cap.addEventListener('pointercancel', rel);
-});
-
-// Joystick
-const joyPad = $('#joy-pad'), joyStick = $('#joy-stick');
-function handleJoyMove(cxClient, cyClient) {
-  const rect = joyPad.getBoundingClientRect();
-  const maxR = rect.width / 2 - 12;
-  let dx = cxClient - (rect.left + rect.width / 2);
-  let dy = cyClient - (rect.top + rect.height / 2);
-  const dist = Math.hypot(dx, dy);
-  if (dist > maxR) { dx = (dx / dist) * maxR; dy = (dy / dist) * maxR; }
-  joyStick.style.transform = `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px))`;
-  joyX = dx / maxR;
-  joyY = -dy / maxR;
-}
-joyPad.addEventListener('pointerdown', (e) => {
-  if (state.driveMode === 'sim') setDriveMode('manual');
-  joyActive = true;
-  joyPad.setPointerCapture(e.pointerId);
-  handleJoyMove(e.clientX, e.clientY);
-});
-joyPad.addEventListener('pointermove', (e) => { if (joyActive) handleJoyMove(e.clientX, e.clientY); });
-const resetJoy = () => { joyActive = false; joyX = 0; joyY = 0; joyStick.style.transform = 'translate(-50%, -50%)'; };
-joyPad.addEventListener('pointerup', resetJoy);
-joyPad.addEventListener('pointercancel', resetJoy);
-
+listen(window,'keyup',e=>setKey(e.key.toLowerCase(),false));
+function handleJoyMove(dx,dy,maxR){if(!(maxR>0))return;const dist=Math.hypot(dx,dy);if(dist>maxR){dx=dx/dist*maxR;dy=dy/dist*maxR;}set('joy',[dx,dy]);joyX=dx/maxR;joyY=-dy/maxR;}
+action('joyStart',(dx,dy,maxR)=>{if(state.driveMode==='sim')setDriveMode('manual');joyActive=true;handleJoyMove(dx,dy,maxR);});
+action('joyMove',(dx,dy,maxR)=>{if(joyActive)handleJoyMove(dx,dy,maxR);});
+action('joyEnd',()=>{joyActive=false;joyX=joyY=0;set('joy',[0,0]);});
 // PLY parsing and normal generation run off the UI thread, so large scans do
 // not freeze camera interaction or live hardware telemetry.
 let plyImportWorker = null;
@@ -1849,7 +1681,7 @@ if (typeof Worker !== 'undefined') {
         scene.add(importedPlyMesh);
         controls.target.copy(geometry.boundingSphere.center);
         state.followCam = false;
-        $('#followCamBtn').classList.remove('active');
+        set('followCam',false);
         const radius=Math.max(1,geometry.boundingSphere.radius);
         camera.far=Math.max(140,radius*8); camera.updateProjectionMatrix();
         camera.position.copy(controls.target).add(new THREE.Vector3(1,-1,1).normalize().multiplyScalar(radius*3));
@@ -1872,25 +1704,22 @@ if (typeof Worker !== 'undefined') {
   }
 }
 
-$('#plyInput').addEventListener('change', async (e) => {
-  const file = e.target.files?.[0];
+action('plyInput',async file=>{
   if (!file) return;
   if (!plyImportWorker) {
     toast('Background PLY loading is unavailable in this browser');
-    e.target.value = '';
     return;
   }
   const id = ++plyImportRequestId;
   try {
     toast(`Reading ${file.name}…`);
     const buffer = await file.arrayBuffer();
+    if(abort.signal.aborted)return;
     pendingPlyImports.set(id, file.name);
     plyImportWorker.postMessage({ id, fileName: file.name, buffer }, [buffer]);
   } catch (error) {
     pendingPlyImports.delete(id);
     toast(`Failed to read PLY: ${error.message}`);
-  } finally {
-    e.target.value = '';
   }
 });
 
@@ -1977,10 +1806,10 @@ function exportMappedPly() {
     toast('Could not start background PLY export');
   }
 }
-$('#exportPlyBtn').addEventListener('click', exportMappedPly);
-$('#expPlyBtn2').addEventListener('click', exportMappedPly);
+action('exportPlyBtn', exportMappedPly);
+action('expPlyBtn2', exportMappedPly);
 
-$('#expCsvBtn').addEventListener('click', () => {
+action('expCsvBtn', () => {
   const rows = ['grid_x,grid_y,world_x_m,world_y_m,filtered_height_m,raw_height_m,variance_m2,roughness_g,class_id,confidence'];
   for (let n = 0; n < mappedCellIndices.length; n++) {
     const i = mappedCellIndices[n];
@@ -1991,17 +1820,14 @@ $('#expCsvBtn').addEventListener('click', () => {
   download(new Blob([rows.join('\n')], { type: 'text/csv' }), 'neuma_5cm_grid.csv');
 });
 
-$('#injectEmiBtn').addEventListener('click', () => {
-  state.cobsDrops++;
-  const el = $('#cobsRecoveryStatus');
-  el.textContent = 'CRC-16 mismatch → resynced on next 0x00';
-  setTimeout(() => { el.textContent = '0x00 delimiter sync: LOCKED'; }, 1800);
+action('injectEmiBtn', () => {
+  if(state.hardwareSession)return;state.cobsDrops++;text('#cobsRecoveryStatus','CRC-16 mismatch → resynced on next 0x00');setTimeout(()=>{if(!abort.signal.aborted){text('#cobsRecoveryStatus','0x00 delimiter sync: LOCKED');store.publish();}},1800);
 });
 
 let loopClosureApplied = false;
-$('#applyLoopClosureBtn').addEventListener('click', (e) => {
+action('applyLoopClosureBtn', (e) => {
   loopClosureApplied = !loopClosureApplied;
-  e.currentTarget.classList.toggle('active', loopClosureApplied);
+  set('loopClosureApplied',loopClosureApplied);
   toast('Loop closure requires a measured endpoint; no map correction applied');
 });
 
@@ -2109,15 +1935,13 @@ function loadRoverFromUrl(url, nameHint) {
 // Without an optional bundled/configured model, use the built-in chassis.
 if (ROVER_MODEL.url) loadRoverFromUrl(ROVER_MODEL.url, 'rover.glb');
 
-$('#modelInput')?.addEventListener('change', (e) => {
-  const file = e.target.files?.[0];
+action('modelInput',file=>{
   if (!file) return;
   loadRoverFromUrl(URL.createObjectURL(file), file.name);
-  e.target.value = '';
 });
 
 // Live orientation fixes: [ ] rotate yaw 90 deg, U cycles the up-axis (90 / -90 / 0)
-window.addEventListener('keydown', (e) => {
+listen(window,'keydown', (e) => {
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || !roverRaw) return;
   if (e.key === '[' || e.key === ']') {
     ROVER_MODEL.yawDeg = (ROVER_MODEL.yawDeg + (e.key === ']' ? 90 : -90) + 360) % 360;
@@ -2240,6 +2064,7 @@ function sensorRows() {
   return rows;
 }
 let selectedZone=0;
+action('selectZone',index=>{if(Number.isInteger(index)&&index>=0&&index<64){selectedZone=index;renderSensorInventory();}});
 function renderSensorInventory() {
   const demo=!state.hardwareSession;
   const ageText=v=>demo?'Simulated':Number.isFinite(v)?Math.round(Math.max(0,performance.now()-v))+' ms':'Unavailable';
@@ -2253,10 +2078,7 @@ function renderSensorInventory() {
     if(valid)count++;
     return {index,valid,available:hasTof,status:state.tofStatus[index],distance:state.tofDistsMm[index]};
   });
-  renderSensorWidgets(sensorRows(),zones,selectedZone,index=>{
-    selectedZone=index;
-    renderSensorInventory();
-  });
+  set('sensorRows',sensorRows());set('zones',zones);set('selectedZone',selectedZone);
   text('#sensorTofSummary',hasTof?count+' of 64 valid zones':'No fresh ToF frame');
   text('#sensorZoneDetail','Zone '+(selectedZone+1)+' · row '+(Math.floor(selectedZone/8)+1)+' · column '+(selectedZone%8+1)+(hasTof?' · raw status '+state.tofStatus[selectedZone]+' · raw distance '+state.tofDistsMm[selectedZone]+' mm':' · unavailable'));
 }
@@ -2278,7 +2100,7 @@ function drawSensorTraces(){
       a.forEach((v,j)=>{if(!Number.isFinite(v)){started=false;return;}const x=36+j/(a.length-1)*(w-40),y=18+(max-v)/span*(h-32);if(started)ctx.lineTo(x,y);else ctx.moveTo(x,y);started=true;});ctx.stroke();ctx.fillStyle=colors[i];ctx.fillText(labels[i],40+i*39,12);});
   }
 }
-$('#sensorExportBtn').addEventListener('click',()=>{
+action('sensorExportBtn', ()=>{
   const lines=[['source','instrument','status','field','value']];
   for(const row of sensorRows()) for(const [field,value] of row.vals) lines.push([state.hardwareSession?'measured':'simulated',row.name,row.status[0],field,row.status[2]?value:'']);
   const hasTof=!state.hardwareSession||(sensorStatus(8)[2]&&fresh(state.lastTofAt));
@@ -2303,7 +2125,7 @@ function drawSensorsView() {
   if (diagAvailable && sensorStatus(1)[2]) { // Accel
     const { ctx, w, h } = prepCanvas($('#plotImuTime'));
     drawGridLines(ctx, w, h);
-    $('#imuRmsSub').textContent = `RMS ${state.accelRms.toFixed(3)} g · ${state.imuTempC.toFixed(1)}°C`;
+    text('#imuRmsSub', `RMS ${state.accelRms.toFixed(3)} g · ${state.imuTempC.toFixed(1)}°C`);
     [[state.histAx, CH.a, 'ax'], [state.histAy, CH.b, 'ay'], [state.histAz, CH.c, 'az']].forEach(([arr, col, lbl], i) => {
       drawLine(ctx, arr, w, h * 0.5, h * 0.42, col);
       ctx.fillStyle = col; ctx.fillText(lbl, 10 + i * 36, 16);
@@ -2315,18 +2137,18 @@ function drawSensorsView() {
     if (state.hardwareSession) {
       if(!fresh(state.lastSpectrumAt)||!state.spectrum){
         unavailablePlot('#plotImuFft', 'Raw 2 kHz FFT available in Mode 1 RUN');
-        $('#fftPeakSub').textContent = 'Awaiting raw capture';
+        text('#fftPeakSub', 'Awaiting raw capture');
       } else {
         const {amplitude_g:a,bin_hz:bin}=state.spectrum;
         const peak=Math.max(...a.slice(1)), idx=a.indexOf(peak,1);
-        $('#fftPeakSub').textContent=(idx*bin).toFixed(1)+' Hz · measured';
+        text('#fftPeakSub', (idx*bin).toFixed(1)+' Hz · measured');
         const bw=(w-24)/a.length,scale=Math.max(peak,0.00001);
         ctx.fillStyle=CH.a; a.forEach((v,i)=>{const bh=Math.min(1,v/scale)*(h-34);ctx.fillRect(12+i*bw,h-18-bh,Math.max(1,bw-1),bh);});
         ctx.fillStyle=CH.text;ctx.fillText('0 Hz',10,h-4);ctx.fillText('500 Hz',w/2-22,h-4);ctx.fillText('1000 Hz',w-53,h-4);
       }
     } else {
     const surf = CLASSES[state.npuClass] || CLASSES[0];
-    $('#fftPeakSub').textContent = `Peak ~${surf.freq} Hz`;
+    text('#fftPeakSub', `Peak ~${surf.freq} Hz`);
     const bins = 48, barW = (w - 24) / bins;
     for (let b = 0; b < bins; b++) {
       const freq = (b / bins) * 500;
@@ -2360,25 +2182,25 @@ function drawSensorsView() {
       }
     }
     ctx.textAlign = 'left';
-    $('#tofValidSub').textContent = `${valid}/64 valid`;
+    text('#tofValidSub', `${valid}/64 valid`);
   }
   if (diagAvailable && (!state.hardwareSession || state.inaMask)) { // Current
     const { ctx, w, h } = prepCanvas($('#plotCurrent'));
     drawGridLines(ctx, w, h);
-    $('#inaSub').textContent = `${state.currentEma.toFixed(2)} A · ${(state.currentEma * state.battVolts).toFixed(2)} W`;
+    text('#inaSub', `${state.currentEma.toFixed(2)} A · ${(state.currentEma * state.battVolts).toFixed(2)} W`);
     drawLine(ctx, state.histCurrent, w, h - 16, (h - 32) / 3.0, CH.c, 1.8);
   }
   if (diagAvailable && sensorStatus(16)[2]) { // PID
     const { ctx, w, h } = prepCanvas($('#plotPid'));
     drawGridLines(ctx, w, h);
-    $('#pidSub').textContent = `vL ${state.vLeft.toFixed(2)} vR ${state.vRight.toFixed(2)} · PWM ${state.pwmPct[0]}/${state.pwmPct[1]}%`;
+    text('#pidSub', `vL ${state.vLeft.toFixed(2)} vR ${state.vRight.toFixed(2)} · PWM ${state.pwmPct[0]}/${state.pwmPct[1]}%`);
     drawLine(ctx, state.histPidTarget, w, h * 0.72, (h * 0.58) / 0.9, CH.dim.replace('0.14', '0.55'));
     drawLine(ctx, state.histPidActual, w, h * 0.72, (h * 0.58) / 0.9, CH.a, 1.8);
   }
   if (diagAvailable && (!state.hardwareSession || fresh(state.lastPoseAt))) { // Compass
     const { ctx, w, h } = prepCanvas($('#plotCompassSlip'));
     const deg = (((state.yaw * 180) / Math.PI) % 360 + 360) % 360;
-    $('#magSub').textContent = `ψ ${deg.toFixed(0)}° · ωz ${state.yawRateGz.toFixed(2)} · US ${(state.us100Mm / 10).toFixed(0)} cm`;
+    text('#magSub', `ψ ${deg.toFixed(0)}° · ωz ${state.yawRateGz.toFixed(2)} · US ${(state.us100Mm / 10).toFixed(0)} cm`);
     const r = Math.min(w * 0.21, h * 0.36), cx = r + 24, cy = h * 0.5;
     ctx.strokeStyle = CH.text; ctx.lineWidth = 1.5;
     ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke();
@@ -2401,7 +2223,7 @@ function drawSensorsView() {
 function drawNpuProbabilities() {
   { // Softmax
     const { ctx, w, h } = prepCanvas($('#plotNpuProbs'));
-    $('#npuLatencySub').textContent = `${state.npuInferMs.toFixed(2)} ms · RTT ${state.uartRttUs} µs`;
+    text('#npuLatencySub', `${state.npuInferMs.toFixed(2)} ms · RTT ${state.uartRttUs} µs`);
     const rowH = (h - 18) / 5;
     for (let c = 0; c < 5; c++) {
       const p = state.npuProbs[c], y = 10 + c * rowH;
@@ -2417,8 +2239,7 @@ function drawNpuProbabilities() {
 function drawNpuView() {
   if (state.hardwareSession) {
     for (const [id, msg] of [['#plotTensorHeatmap','Actual model tensor not streamed'],['#plotCpuThreads','Per-thread utilization not streamed'],['#plotKalmanCell','Per-cell filter history not streamed']]) unavailablePlot(id, msg);
-    const log = $('#cobsHexLog');
-    log.textContent = fresh(state.lastNpuAt) ? 'Raw UART frame bytes are not streamed.' : 'Luckfox telemetry unavailable or stale';
+    text('#cobsHexLog',fresh(state.lastNpuAt)?'Raw UART frame bytes are not streamed.':'Luckfox telemetry unavailable or stale');set('uartLines',[]);
     text('#uartBwSub', fresh(state.lastNpuAt) ? `RX ${state.cobsRxFrames} · drops ${state.cobsDrops}` : 'Unavailable');
     if (!fresh(state.lastNpuAt)) { unavailablePlot('#plotNpuProbs','NPU result unavailable or stale'); text('#npuLatencySub','Unavailable'); }
     else drawNpuProbabilities();
@@ -2459,14 +2280,12 @@ function drawNpuView() {
     });
   }
   { // COBS log
-    const log = $('#cobsHexLog');
     if (Math.random() < 0.24) {
       const seq = (Math.floor(performance.now() / 64) & 0xffff).toString(16).padStart(4, '0');
       const line = `[COBS] TYPE=01 (6CH 1544B) SEQ=${seq} |ωz|=${Math.abs(state.yawRateGz).toFixed(2)} → CLASS=${state.npuClass} CONF=${state.npuConf.toFixed(2)} RTT=${state.uartRttUs}µs CRC=OK`;
-      const kept = log.innerHTML.split('<br>').slice(0, 14).join('<br>');
-      log.innerHTML = `${line}<br>${kept}`;
+      set('uartLines',[line,...(get('uartLines')||[])].slice(0,15));
     }
-    $('#uartBwSub').textContent = `30.9 kB/s · RX ${state.cobsRxFrames} · drops ${state.cobsDrops}`;
+    text('#uartBwSub', `30.9 kB/s · RX ${state.cobsRxFrames} · drops ${state.cobsDrops}`);
   }
   { // Kalman
     const { ctx, w, h } = prepCanvas($('#plotKalmanCell'));
@@ -2497,12 +2316,6 @@ const MAX_RENDER_INTERVAL_MS = 1000 / 30;
 let currentRenderIntervalMs = BASE_RENDER_INTERVAL_MS;
 let slowFrameStreak = 0;
 let fastFrameStreak = 0;
-const hudTextCache = new Map();
-const text = (sel, v) => {
-  let el = hudTextCache.get(sel);
-  if (!el) { el = $(sel); if (el) hudTextCache.set(sel, el); }
-  if (el && el.textContent !== String(v)) el.textContent = String(v);
-};
 const signed = (v, d = 2) => `${v >= 0 ? '+' : ''}${v.toFixed(d)}`;
 
 // Use EXT_disjoint_timer_query_webgl2 when available to observe actual GPU
@@ -2638,8 +2451,9 @@ function renderScene(now) {
   lastRenderTime = now;
 }
 
+let animationFrame;
 function animate(now) {
-  requestAnimationFrame(animate);
+  if(abort.signal.aborted)return;animationFrame=requestAnimationFrame(animate);
   const elapsedMs = clamp(now - lastTime, 0, 150);
   lastTime = now;
   lastLoopElapsedMs = elapsedMs;
@@ -2661,7 +2475,7 @@ function animate(now) {
     }
   }
 
-  const mapIsActive = $('#view-map').classList.contains('active');
+  const mapIsActive = get('workspace')==='view-map';
   if (mapIsActive && !document.hidden) {
     if (mappedVoxelCount > 0 && terrainSurfaceDirty && !terrainWorkerBusy && !importedPlyMesh) {
       requestTerrainRebuild();
@@ -2692,16 +2506,16 @@ function animate(now) {
   }
 }
 
-document.addEventListener('visibilitychange', () => {
+listen(document,'visibilitychange', () => {
   lastTime = performance.now();
   lastRenderTime = 0;
   if (!document.hidden) invalidateRender();
 });
-canvasEl.addEventListener('webglcontextlost', (event) => {
+listen(canvasEl,'webglcontextlost', (event) => {
   event.preventDefault();
   toast('3D graphics paused — waiting for WebGL context recovery');
 });
-canvasEl.addEventListener('webglcontextrestored', () => {
+listen(canvasEl,'webglcontextrestored', () => {
   invalidateRender();
   toast('3D graphics context restored');
 });
@@ -2712,7 +2526,7 @@ function updateHud() {
   const pending = live && performance.now() - state.armRequestedAt < 700 && !state.armConfirmed;
   const label = !state.hardwareSession ? 'SIMULATION ONLY' : !live ? 'LINK LOST / UNAVAILABLE' :
     state.physicalLatched ? 'PHYSICAL RESET REQUIRED' : pending ? 'ARM REQUEST PENDING' : state.armConfirmed ? 'ARM CONFIRMED · V2' : 'DISARMED · V2';
-  $('#missionSafety').dataset.tone = !state.hardwareSession ? 'demo' : !live || state.physicalLatched ? 'danger' : pending ? 'pending' : state.armConfirmed ? 'armed' : 'safe';
+  set('missionTone',!state.hardwareSession ? 'demo' : !live || state.physicalLatched ? 'danger' : pending ? 'pending' : state.armConfirmed ? 'armed' : 'safe');
   text('#missionSafetyText', label);
   text('#missionRequested', names[state.runState] || 'Unknown');
   text('#missionReported', live ? names[state.reportedRunState] || 'Unknown' : 'Unavailable');
@@ -2720,8 +2534,8 @@ function updateHud() {
   text('#missionUdp', live ? state.udpMissing.toLocaleString() + ' / ' + state.udpReordered.toLocaleString() : '—');
   text('#missionCoverage', ((state.hardwareSession ? state.missionMapped : mappedVoxelCount) * 0.0025).toFixed(2) + (state.hardwareSession ? ' m² (mission)' : ' m² (view)'));
   drawMissionOverview();
-  $('#btnStateRun').disabled = state.hardwareSession && (!live || !state.armConfirmed);
-  $('#btnClearEstop').disabled = !live || pending || state.physicalLatched;
+  set('canRun',!state.hardwareSession||(live&&state.armConfirmed));
+  set('canArm',live&&!pending&&!state.physicalLatched);set('hardwareSession',state.hardwareSession);
   if (state.hardwareSession && !state.armConfirmed && state.armRequestedAt !== -Infinity && !pending) {
     state.armRequestedAt = -Infinity;
     toast('Arm not confirmed — check physical E-stop and telemetry');
@@ -2750,7 +2564,7 @@ function updateHud() {
 
   for (let i = 0; i < 4; i++) {
     const active = i < state.numWheels;
-    $(`#wc-${i}`).classList.toggle('inactive', !active);
+    set('wheelCount',state.numWheels);
     if (active) {
       text(`#wc-pwm-${i}`, `${state.pwmPct[i]}%`);
       text(`#wc-i-${i}`, `${state.inaAmps[i].toFixed(2)}A · ${state.vWheels[i].toFixed(2)}m/s`);
@@ -2788,7 +2602,7 @@ function updateHud() {
 
   [['cue1', state.slipCue1Yaw], ['cue2', state.slipCue2Cur], ['cue3', state.slipCue3Vib]].forEach(([id, v]) => {
     text(`#${id}-val`, v.toFixed(2));
-    $(`#${id}-bar`).style.width = `${clamp(v * 100, 0, 100)}%`;
+    set(`${id}-bar`, `${clamp(v * 100, 0, 100)}%`);
   });
 
   for (let c = 0; c < 5; c++) text(`#leg-cnt-${c}`, classCellCounts[c].toLocaleString());
@@ -2812,18 +2626,27 @@ function updateHud() {
   // Visual confidence is unavailable rather than retaining a stale arc.
   const confidenceAvailable = (!state.hardwareSession || fresh(state.lastNpuAt)) &&
     Number.isFinite(state.npuConf) && state.npuConf >= 0 && state.npuConf <= 1;
-  const ring = $('#confidenceRing');
-  ring.dataset.available = String(confidenceAvailable);
-  ring.style.setProperty('--confidence', confidenceAvailable ? `${state.npuConf * 100}%` : '0%');
+  set('confidence',confidenceAvailable?state.npuConf*100:null);
   if (!confidenceAvailable) text('#l-npu-conf', '—');
   if (state.hardwareSession && !fresh(state.lastDiagAt)) {
-    for (let i=1;i<=3;i++) { text(`#cue${i}-val`, '—'); $(`#cue${i}-bar`).style.width = '0%'; }
+    for (let i=1;i<=3;i++) { text(`#cue${i}-val`, '—'); set('cue'+i+'-bar','0%'); }
   }
-  if ($('#view-sensors').classList.contains('active')) drawSensorsView();
-  if ($('#view-npu').classList.contains('active'))     drawNpuView();
-  if ($('#view-eval').classList.contains('active'))    drawEvalView();
+  if (get('workspace')==='view-sensors') drawSensorsView();
+  if (get('workspace')==='view-npu')     drawNpuView();
+  if (get('workspace')==='view-eval')    drawEvalView();
+  store.publish();
 }
 
-requestAnimationFrame(animate);
-window.addEventListener('blur', () => { if (state.wsConnected) setRunState(0); });
-document.addEventListener('visibilitychange', () => { if (document.hidden && state.wsConnected) setRunState(0); });
+animationFrame=requestAnimationFrame(animate);
+listen(window,'blur', () => { resetInput(); if (state.wsConnected) setRunState(0); store.publish(); });
+listen(document,'visibilitychange', () => { if(document.hidden){resetInput();if(state.wsConnected)setRunState(0);store.publish();} });
+
+set('ready',true);updateHud();store.publish();
+return ()=>{
+ setRunState(0);abort.abort();clearInterval(commandInterval);clearTimeout(toastTimer);clearTimeout(smoothingRebuildTimer);cancelAnimationFrame(animationFrame);resizeObserver.disconnect();
+ const connection=wsConn;wsConn=null;if(connection)connection.close();
+ terrainWorker?.terminate();plyImportWorker?.terminate();plyExportWorker?.terminate();
+ controls.dispose();scene.traverse(o=>{o.geometry?.dispose();if(o.material)for(const m of [].concat(o.material))m.dispose();});
+ renderer.dispose();store.clearActions();set('ready',false);store.publish();
+};
+}

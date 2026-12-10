@@ -1,4 +1,4 @@
-import { createRoot } from "react-dom/client";
+import { useField,useMission } from "../missionContext";
 import { Activity, Battery, CircuitBoard, Compass, Gauge, Radar, Radio, ScanLine } from "lucide-react";
 import { Badge, Button, Card } from "./ui/primitives.jsx";
 
@@ -32,13 +32,5 @@ function ZoneGrid({ zones, selected, onSelect }) {
     </Button>);
 }
 
-// These two empty host nodes are dedicated React islands. Unlike the legacy
-// engine-owned shell, React reconciles their real telemetry props every update.
-let inventoryRoot;
-let zoneRoot;
-export function renderSensorWidgets(rows, zones, selected, onSelect) {
-  inventoryRoot ??= createRoot(document.getElementById("sensorInventory"));
-  zoneRoot ??= createRoot(document.getElementById("sensorZones"));
-  inventoryRoot.render(rows.map(row => <InstrumentCard key={row.id} row={row} />));
-  zoneRoot.render(<ZoneGrid zones={zones} selected={selected} onSelect={onSelect} />);
-}
+export function SensorInventory(){const rows=useField("sensorRows",[]);return <div className="sensor-inventory" id="sensorInventory">{rows.map(row=><InstrumentCard key={row.id} row={row}/>)}</div>;}
+export function SensorZones(){const zones=useField("zones",[]),selected=useField("selectedZone",0),store=useMission();return <div className="sensor-zone-grid" id="sensorZones" aria-label="8 by 8 ToF zones"><ZoneGrid zones={zones} selected={selected} onSelect={i=>store.dispatch("selectZone",i)}/></div>;}

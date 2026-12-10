@@ -1,6 +1,6 @@
 # NEUMA Mission Control · React dashboard
 
-The dashboard uses **Vite, React 19, Tailwind CSS 4, Lucide React and locally owned shadcn-style components**. Three.js and the PLY parser are installed as npm dependencies and all three workers are bundled locally.
+The dashboard uses **Vite, React 19, Tailwind CSS 4, Lucide React and official shadcn New York v4 registry components with local mission adapters**. Three.js and the PLY parser are installed as npm dependencies and all three workers are bundled locally.
 
 ## Start
 Install Node.js 20.19+ (Node 22 LTS recommended), then from this directory:
@@ -27,14 +27,15 @@ python3 -m http.server 8080 --directory dist --bind 127.0.0.1
 ```
 
 ## Architecture
-- `src/components/`: four React workspaces, shared mission header, live telemetry, dialogs and notifications.
-- `src/components/ui/primitives.jsx`: shadcn-style Card, Button, Badge, Input, NativeSelect, Slider, Switch, Tabs, Dialog, Table, Toast and ButtonGroup primitives, using Tailwind, CVA and Radix Slot. `components.json` configures shadcn's registry tooling.
-- `src/components/SensorWidgets.jsx`: React-rendered instrument cards and 64-zone grid driven by the existing real/simulated telemetry.
-- `src/theme.css`: semantic green/white/black design tokens; `src/dashboard.css` adds dashboard-specific refinements.
-- `script.js`: existing NEUMA mission engine, high-frequency rendering, telemetry, link and command state. The React shell mounts once before the engine loads; do not re-render the shell or use React StrictMode/Fast Refresh while this imperative engine is active. Native form controls and explicit DOM ids are intentional compatibility boundaries. Reload the browser after development edits.
-- Three workers: terrain generation, PLY import, and PLY export.
 
-The legacy HTML was replaced by JSX components, not IFRAME embedding. The original command protocol and physical-reset/rearm constraints remain authoritative. A future full React state migration should first define a typed store and test the command and firmware state machine against real hardware.
+- **React ownership:** MissionProvider creates and disposes the mission engine, owns its subscription store, and supplies it via context. All dashboard readings, active controls, selected tabs, dialogs, notification state, sensor cards and zone selection are declarative React components.
+- **Synchronous command authority:** script.js exports createMissionEngine(store). Private safety, authenticated bridge state, 20 Hz simulation/drive calculations, geometry, telemetry buffers and timers are not dependent on React renders. Commands execute synchronously through registered handlers and publish immutable presentation snapshots. React does not authorize motor movement.
+- **Canvas boundaries:** React supplies registered refs for Three.js and the existing 2D chart canvases. The numerical renderer writes pixels, not React-managed DOM. No document.querySelector, innerHTML, textContent, classList, or native button event attachment remains in the mission engine.
+- **UI system:** src/components/ui contains the vendored official shadcn New York v4 TSX registry sources and local JSX adapters. See the registry provenance and MIT license there. The theme is neutral charcoal/white with green for active information and red for stop/warnings.
+- **Workers:** terrain generation, PLY import, and PLY export remain separate bundled workers. Explicit engine cleanup stops, closes the socket, cancels timers/animation, disconnects resize observer, terminates workers, and disposes the renderer.
+- Vite hot refresh remains disabled to avoid replacing an active mission during development. Reload the browser after development edits.
+
+The original versioned protocol and firmware's physical-reset/rearm requirements remain authoritative. The UI is not a substitute for the physical E-stop.
 
 ## Operational caution
 The production build is not motor-safety certification. Use simulation first, then validate live telemetry and physical E-stop/rearm with the rover restrained and wheels off the ground. Do not expose the bridge to an untrusted network.

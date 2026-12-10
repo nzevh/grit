@@ -7,7 +7,6 @@ export default defineConfig({
   base: "./",
   plugins: [react(), tailwindcss()],
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
-  // The existing mission engine owns a WebSocket, workers and frame loop.
-  // Force a fresh page instead of replacing React DOM under an active engine.
+  // Avoid hot-replacing an active hardware mission. Reload deliberately after edits.
   server: { hmr: false },
 });
