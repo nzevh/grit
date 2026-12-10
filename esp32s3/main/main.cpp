@@ -80,6 +80,8 @@ static std::atomic<bool>     g_mode_live_mapping{false};
 static std::atomic<uint8_t>  g_run_state{static_cast<uint8_t>(RunState::STOPPED)};
 struct TimedCommand { LaptopCmdPacket packet; uint64_t received_us; };
 static QueueHandle_t g_command_queue = nullptr;
+// Sticky until the control task consumes it; a later RUN cannot overwrite STOP.
+static std::atomic<bool> g_stop_requested{false};
 static std::atomic<bool> g_calibration_ready{false};
 static std::atomic<float> g_target_left{0}, g_target_right{0};
 static std::atomic<bool>     g_hw_estop_latched{false};
@@ -304,12 +306,14 @@ static void control_and_pose_task(void* arg) {
 
         const bool pressed = gpio_get_level(cfg::kPinEstopButton) == 0;
         const bool reset = safety.sampleButton(pressed, now_us);
-        if (pressed || reset || safety.physicalLatched()) xQueueReset(g_command_queue);
+        const bool stop_requested = g_stop_requested.exchange(false);
+        if (stop_requested) safety.disarm();
+        if (pressed || reset || stop_requested || safety.physicalLatched()) xQueueReset(g_command_queue);
         const uint64_t battery_ts = g_battery_last_valid_us.load();
         const bool battery_unavailable = !cfg::kBenchTestNoMotors &&
             (!battery_ts || g_latest_battery_v.load() < cfg::kBatteryLowCutoffVolts ||
              (now_us >= battery_ts && now_us - battery_ts > 500000));
-        const bool inhibit = pressed || reset || battery_unavailable ||
+        const bool inhibit = pressed || reset || stop_requested || battery_unavailable ||
                              g_low_batt_latched.load() || !g_calibration_ready.load();
         safety.tick(now_us, cfg::kCmdWatchdogTimeoutUs, inhibit);
         TimedCommand incoming{};
@@ -559,7 +563,11 @@ static void comms_and_telemetry_task(void* arg) {
 
         if (g_udp.pollLaptopCommand(cmd)) {
             TimedCommand incoming{cmd, static_cast<uint64_t>(esp_timer_get_time())};
-            xQueueOverwrite(g_command_queue, &incoming);
+            if (cmd.logging_state == 0) {
+                g_stop_requested.store(true);
+            } else {
+                xQueueOverwrite(g_command_queue, &incoming);
+            }
             if (!cfg::kModePinIsLatchingSwitch && (cmd.mode_cmd == 0 || cmd.mode_cmd == 1)) {
                 live_mode = (cmd.mode_cmd == 1);
                 g_mode_live_mapping.store(live_mode, std::memory_order_relaxed);
@@ -676,7 +684,7 @@ static void comms_and_telemetry_task(void* arg) {
                     .timestamp_us   = static_cast<uint64_t>(esp_timer_get_time()),
                     .uptime_s       = now_ms / 1000U,
                     .dropped_frames = g_link.droppedFrames(),
-                    .cpu_load       = 35
+                    .cpu_load       = 255 // unavailable; no runtime CPU measurement
                 };
                 g_link.sendPacket(MsgType::STATUS, &st, sizeof(st));
             }

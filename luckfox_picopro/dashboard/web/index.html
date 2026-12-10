@@ -45,7 +45,7 @@
         </div>
         <button class="status-pill" id="openConnModalBtn" title="Configure WebSocket bridge">
           <span class="status-dot" id="connDot"></span>
-          <span id="connText">HARDWARE TWIN</span>
+          <span id="connText">HARDWARE TWIN · SIMULATED</span>
         </button>
       </div>
 
@@ -189,9 +189,9 @@
                 <button class="ctrl-btn active" id="btnMode2">Mode 2: Map</button>
               </div>
               <div class="btn-group">
-                <button class="ctrl-btn active" id="btnStateRun">Run</button>
+                <button class="ctrl-btn" id="btnStateRun">Run</button>
                 <button class="ctrl-btn" id="btnStatePause">Pause</button>
-                <button class="ctrl-btn" id="btnStateStop">Stop</button>
+                <button class="ctrl-btn stop-on" id="btnStateStop">Stop</button>
               </div>
               <div class="btn-group">
                 <button class="ctrl-btn danger" id="btnEstop">E-STOP</button>
@@ -309,7 +309,7 @@
         <div class="bento-grid bento-eval">
           <article class="card plot-card"><div class="card-header"><h3>Exp 1: confusion matrix (Loc B)</h3><span class="badge">6-ch CNN</span></div><div class="canvas-wrap"><canvas class="plot-canvas" id="plotConfMatrix"></canvas></div></article>
           <article class="card plot-card"><div class="card-header"><h3>Exp 2: channel ablation</h3><span class="badge">Macro-F1</span></div><div class="canvas-wrap"><canvas class="plot-canvas" id="plotAblation"></canvas></div></article>
-          <article class="card plot-card"><div class="card-header"><h3>Exp 5 &amp; 8: loop closure</h3><button class="chip-btn chip-light" id="applyLoopClosureBtn">Toggle correction</button></div><div class="canvas-wrap"><canvas class="plot-canvas" id="plotLoopClosure"></canvas></div></article>
+          <article class="card plot-card"><div class="card-header"><h3>Exp 5 &amp; 8: loop closure</h3><button class="chip-btn chip-light" id="applyLoopClosureBtn" disabled>Awaiting measurement</button></div><div class="canvas-wrap"><canvas class="plot-canvas" id="plotLoopClosure"></canvas></div></article>
 
           <article class="card table-card span-2">
             <div class="card-header"><h3>Ten-experiment validation matrix</h3><span class="badge">Project NEUMA</span></div>
@@ -317,16 +317,16 @@
               <table class="data-table">
                 <thead><tr><th>Experiment</th><th>Protocol</th><th>Metric</th><th>Target</th><th>Status</th></tr></thead>
                 <tbody>
-                  <tr><td>1. Terrain classification</td><td>Train Loc A, test held-out Loc B</td><td>Macro-F1</td><td>Held-out Loc B</td><td><span class="pill-ok">READY</span></td></tr>
-                  <tr><td>2. Input ablation</td><td>3-ch &rarr; 4-ch &rarr; 5-ch &rarr; 6-ch</td><td>&Delta; Macro-F1</td><td>Steering robustness</td><td><span class="pill-ok">READY</span></td></tr>
-                  <tr><td>3. Speed robustness</td><td>Train 0.20 &amp; 0.35, test 0.50 m/s</td><td>&Delta;F1</td><td>Speed-conditioned</td><td><span class="pill-ok">READY</span></td></tr>
-                  <tr><td>4. Quantization &amp; latency</td><td>FP32 ONNX vs INT8 .rknn</td><td>&Delta;F1 / cos / ms</td><td>~0.86 ms &middot; cos &ge; 0.985</td><td><span class="pill-ok">READY</span></td></tr>
-                  <tr><td>5. Odometry loop drift</td><td>4 m square, 5 CW + 5 CCW</td><td>Return-to-start error</td><td>Calibrated Dw &amp; b</td><td><span class="pill-ok">READY</span></td></tr>
-                  <tr><td>6. Slip detection</td><td>Tape vs loose gravel/sand</td><td>Slip-flag hit rate</td><td>3-cue + 4WD diff</td><td><span class="pill-ok">READY</span></td></tr>
-                  <tr><td>7. Height accuracy</td><td>15% ramp, 3.5 cm step vs laser</td><td>Height RMSE (mm)</td><td>1D Kalman ToF</td><td><span class="pill-ok">READY</span></td></tr>
-                  <tr><td>8. Whole-map quality</td><td>Multi-surface raw vs loop-closed</td><td>Height RMSE / cell acc</td><td>5&times;5 cm grid</td><td><span class="pill-ok">READY</span></td></tr>
-                  <tr><td>9. Split arch &amp; glass</td><td>ESP32 + Luckfox vs single board</td><td>IMU OVF / glass flag</td><td>0 OVF &middot; sonar hit</td><td><span class="pill-ok">READY</span></td></tr>
-                  <tr><td>10. Lights-off run</td><td>Multi-surface course at 0 lux</td><td>&Delta; vs lit baseline</td><td>Camera-free parity</td><td><span class="pill-ok">READY</span></td></tr>
+                  <tr><td>1. Terrain classification</td><td>Train Loc A, test held-out Loc B</td><td>Macro-F1</td><td>Held-out Loc B</td><td><span class="pill-ok">NOT RUN</span></td></tr>
+                  <tr><td>2. Input ablation</td><td>3-ch &rarr; 4-ch &rarr; 5-ch &rarr; 6-ch</td><td>&Delta; Macro-F1</td><td>Steering robustness</td><td><span class="pill-ok">NOT RUN</span></td></tr>
+                  <tr><td>3. Speed robustness</td><td>Train 0.20 &amp; 0.35, test 0.50 m/s</td><td>&Delta;F1</td><td>Speed-conditioned</td><td><span class="pill-ok">NOT RUN</span></td></tr>
+                  <tr><td>4. Quantization &amp; latency</td><td>FP32 ONNX vs INT8 .rknn</td><td>&Delta;F1 / cos / ms</td><td>Measure latency and cosine similarity</td><td><span class="pill-ok">NOT RUN</span></td></tr>
+                  <tr><td>5. Odometry loop drift</td><td>4 m square, 5 CW + 5 CCW</td><td>Return-to-start error</td><td>Calibrated Dw &amp; b</td><td><span class="pill-ok">NOT RUN</span></td></tr>
+                  <tr><td>6. Slip detection</td><td>Tape vs loose gravel/sand</td><td>Slip-flag hit rate</td><td>3-cue + 4WD diff</td><td><span class="pill-ok">NOT RUN</span></td></tr>
+                  <tr><td>7. Height accuracy</td><td>15% ramp, 3.5 cm step vs laser</td><td>Height RMSE (mm)</td><td>1D Kalman ToF</td><td><span class="pill-ok">NOT RUN</span></td></tr>
+                  <tr><td>8. Whole-map quality</td><td>Multi-surface raw vs loop-closed</td><td>Height RMSE / cell acc</td><td>5&times;5 cm grid</td><td><span class="pill-ok">NOT RUN</span></td></tr>
+                  <tr><td>9. Split arch &amp; glass</td><td>ESP32 + Luckfox vs single board</td><td>IMU OVF / glass flag</td><td>0 OVF &middot; sonar hit</td><td><span class="pill-ok">NOT RUN</span></td></tr>
+                  <tr><td>10. Lights-off run</td><td>Multi-surface course at 0 lux</td><td>&Delta; vs lit baseline</td><td>Camera-free parity</td><td><span class="pill-ok">NOT RUN</span></td></tr>
                 </tbody>
               </table>
             </div>

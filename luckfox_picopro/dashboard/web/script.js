@@ -892,6 +892,9 @@ function clearVoxelMap() {
 const state = {
   wsConnected: false,
   liveTelemetrySeen: false,
+  hardwareSession: false,
+  lastDiagAt: -Infinity, lastPoseAt: -Infinity, lastTofAt: -Infinity, lastNpuAt: -Infinity,
+  armConfirmed: false, reportedRunState: 0, inaMask: 0,
   mode2Live: true,
   runState: 0,          // 0 stopped, 1 running, 2 paused
   selectedSurfMenu: 0,  // 0..4 explicit, 5 auto
@@ -998,8 +1001,8 @@ function computeWheelCommands(dt) {
     const halfDiff = 0.5 * (turn * 1.25) * TRACK_WIDTH_M;
     vL = base - halfDiff; vR = base + halfDiff;
   }
-  state.cmdVLeft = vL;
-  state.cmdVRight = vR;
+  state.cmdVLeft = clamp(vL, -0.8, 0.8);
+  state.cmdVRight = clamp(vR, -0.8, 0.8);
 }
 
 function pushHistories(ax, ay, az, spd, cur, absOmega, tgt) {
@@ -1224,6 +1227,13 @@ function sendWsJson(obj) {
   if (wsConn && wsConn.readyState === WebSocket.OPEN) wsConn.send(JSON.stringify(obj));
 }
 
+const DIAG_TIMEOUT_MS = 500;
+function fresh(at) { return performance.now() - at <= DIAG_TIMEOUT_MS; }
+function resetInput() {
+  for (const k of Object.keys(keysDown)) keysDown[k] = false;
+  joyActive = false; joyX = joyY = 0;
+  $$('.key-cap.pressed').forEach(el => el.classList.remove('pressed'));
+}
 function pushCommandToBridge(clearEstop = 0) {
   sendWsJson({
     type: 'cmd',
@@ -1236,7 +1246,13 @@ function pushCommandToBridge(clearEstop = 0) {
     drive_mode: state.driveMode,
   });
 }
-setInterval(() => pushCommandToBridge(0), 100);
+setInterval(() => {
+  if (state.hardwareSession && state.wsConnected && !fresh(state.lastDiagAt)) {
+    if (state.runState !== 0) setRunState(0);
+    $('#connText').textContent = 'CONNECTED · ESP32 telemetry stale/unavailable';
+  }
+  pushCommandToBridge(0);
+}, 100);
 
 function ingestLuckfoxVoxelDeltas(cells) {
   if (!Array.isArray(cells) || !cells.length || importedPlyMesh) return;
@@ -1269,8 +1285,14 @@ function ingestLuckfoxVoxelDeltas(cells) {
 }
 
 function handleBridgeMessage(d) {
+  if (!d || typeof d !== 'object') return;
   switch (d.type) {
     case 'esp32_sys_diag': {
+      state.lastDiagAt = performance.now();
+      state.reportedRunState = d.run_state;
+      state.armConfirmed = d.arm_confirmed === true;
+      state.inaMask = d.ina_mask || 0;
+      if (state.runState === 1 && !state.armConfirmed) setRunState(0);
       state.liveTelemetrySeen = true;
       $('#connText').textContent = 'LIVE · ESP32 ' + (['STOPPED', 'RUNNING', 'PAUSED'][d.run_state] || 'UNKNOWN');
       state.numWheels = d.num_wheels || 2;
@@ -1297,37 +1319,32 @@ function handleBridgeMessage(d) {
       break;
     }
     case 'esp32_pose':
+      state.lastPoseAt = performance.now();
       state.liveTelemetrySeen = true;
       Object.assign(state, { x: d.x, y: d.y, z: d.z, yaw: d.yaw, pitch: d.pitch, roll: d.roll, vLinear: d.speed, slipScore: d.slip });
       updateRover3DAndCamera();
       if (Math.abs(d.speed) > 0.01) pushTrailPoint(d.x, d.y, d.z);
       break;
     case 'esp32_tof':
+      state.lastTofAt = performance.now();
       if (Array.isArray(d.dist_mm)) state.tofDistsMm.set(d.dist_mm.slice(0, 64));
       if (Array.isArray(d.status))  state.tofStatus.set(d.status.slice(0, 64));
       if (d.us100_mm !== undefined) state.us100Mm = d.us100_mm;
       break;
     case 'neuma_dual_telemetry':
       state.liveTelemetrySeen = true;
-      $('#connText').textContent = 'LIVE · ESP32 ' + (['STOPPED', 'RUNNING', 'PAUSED'][d.run_state] || 'UNKNOWN');
+      if (d.npu_fresh === true) state.lastNpuAt = performance.now();
+      else state.lastNpuAt = -Infinity;
+      if (d.pose_fresh === true) state.lastPoseAt = performance.now();
       state.npuClass = d.npu_class; state.npuConf = d.npu_conf; state.npuInferMs = d.npu_ms;
       if (Array.isArray(d.probs)) state.npuProbs = d.probs;
       state.lfCpu = d.lf_cpu; state.lfTemp = d.lf_temp; state.lfRamMb = d.lf_ram_mb;
       state.cobsRxFrames = d.rx_win + d.rx_pose + d.rx_tof;
       state.cobsDrops = d.crc_drops;
       state.zDriftOffset = d.z_drift;
-      Object.assign(state, { x: d.x, y: d.y, z: d.z, yaw: d.yaw, pitch: d.pitch, roll: d.roll });
-      if (d.num_wheels) state.numWheels = d.num_wheels;
-      if (Array.isArray(d.ina_amps)) state.inaAmps = d.ina_amps;
-      if (Array.isArray(d.pcnt)) state.pcntTotal = d.pcnt;
-      if (Array.isArray(d.v_wheels)) state.vWheels = d.v_wheels;
-      if (Array.isArray(d.pwm)) state.pwmPct = d.pwm.map(Math.round);
-      if (d.batt_v !== undefined) state.battVolts = d.batt_v;
-      if (d.cur_ema !== undefined) state.currentEma = d.cur_ema;
-      if (d.rtt_us !== undefined) state.uartRttUs = d.rtt_us;
-      if (d.us100_mm !== undefined) state.us100Mm = d.us100_mm;
+      if (d.pose_fresh === true) Object.assign(state, { x: d.x, y: d.y, z: d.z, yaw: d.yaw, pitch: d.pitch, roll: d.roll });
       updateRover3DAndCamera();
-      pushTrailPoint(d.x, d.y, d.z);
+      if (d.pose_fresh === true) pushTrailPoint(d.x, d.y, d.z);
       ingestLuckfoxVoxelDeltas(d.cells);
       if (Number.isFinite(d.dirty_drops) && d.dirty_drops > (state.lastDirtyDrops || 0)) {
         toast('Live map updates dropped — exported map may contain additional cells');
@@ -1341,6 +1358,8 @@ function handleBridgeMessage(d) {
       state.recElapsedS = d.elapsed_s || 0;
       updateRecUi();
       break;
+    case 'rec_error':
+      state.isRecording = false; updateRecUi(); toast(d.message || 'Recording failed'); break;
     case 'rec_saved':
       state.isRecording = false;
       updateRecUi();
@@ -1356,10 +1375,11 @@ $('#conn-modal').addEventListener('click', (e) => { if (e.target === e.currentTa
 $('#disconnectBridgeBtn').addEventListener('click', () => {
   if (wsConn) wsConn.close();
   $('#conn-modal').classList.remove('open');
-  toast('Disconnected — hardware twin active');
+  toast('Disconnected — live map retained, simulation stopped');
 });
 
 $('#connectBridgeBtn').addEventListener('click', () => {
+  if (!state.hardwareSession && (mappedVoxelCount || importedPlyMesh)) { toast('Clear or export the demo/imported map before connecting to hardware.'); return; }
   const url = $('#inpWsUrl').value.trim();
   $('#conn-modal').classList.remove('open');
   try {
@@ -1370,6 +1390,10 @@ $('#connectBridgeBtn').addEventListener('click', () => {
       if (wsConn !== conn) return;
       setRunState(0);
       state.wsConnected = true;
+      state.hardwareSession = true;
+      state.lastDiagAt = state.lastPoseAt = state.lastTofAt = state.lastNpuAt = -Infinity;
+      state.armConfirmed = false; resetInput();
+      for (const arr of [state.histAx,state.histAy,state.histAz,state.histSpeed,state.histCurrent,state.histSteer,state.histPidTarget,state.histPidActual]) arr.fill(0);
       setDriveMode('manual');
       $('#connDot').classList.add('live');
       $('#connText').textContent = 'CONNECTED · awaiting hardware telemetry';
@@ -1383,7 +1407,8 @@ $('#connectBridgeBtn').addEventListener('click', () => {
       state.liveTelemetrySeen = false;
       state.isRecording = false;
       $('#connDot').classList.remove('live', 'rec');
-      $('#connText').textContent = 'HARDWARE TWIN';
+      $('#connText').textContent = 'DISCONNECTED · map retained';
+      state.armConfirmed = false; resetInput();
       updateRecUi();
     };
     conn.onerror = () => toast('Bridge unreachable — start telemetry_websocket_bridge.py');
@@ -1392,7 +1417,7 @@ $('#connectBridgeBtn').addEventListener('click', () => {
       try { handleBridgeMessage(JSON.parse(ev.data)); } catch (err) { console.warn('bridge message error', err); }
     };
   } catch (_) {
-    toast('Bridge offline — hardware twin active');
+    toast('Bridge offline — no live telemetry');
   }
 });
 
@@ -1496,6 +1521,10 @@ $('#btnMode1').addEventListener('click', () => setOperatingMode(false));
 $('#btnMode2').addEventListener('click', () => setOperatingMode(true));
 
 function setRunState(rs) {
+  if (rs === 1 && state.hardwareSession && (!state.wsConnected || !fresh(state.lastDiagAt) || !state.armConfirmed)) {
+    toast('Run blocked — fresh telemetry and confirmed arm required'); return;
+  }
+  if (rs === 0) { state.armConfirmed = false; resetInput(); }
   state.runState = rs;
   if (rs === 0) state.runElapsedSec = 0;
   $('#btnStateRun').className   = 'ctrl-btn' + (rs === 1 ? ' active' : '');
@@ -1516,13 +1545,15 @@ $('#btnEstop').addEventListener('click', () => {
   toast('STOP requested — verify actual rover state');
 });
 $('#btnClearEstop').addEventListener('click', () => {
+  if (!state.wsConnected || !fresh(state.lastDiagAt)) { toast('Connect to fresh ESP32 telemetry before requesting arm'); return; }
+  resetInput();
   setRunState(2);
   pushCommandToBridge(0xA1);
   toast('Arm requested at zero speed. Physical E-stop must be reset first.');
 });
 
 function setDriveMode(mode) {
-  if (mode === 'sim' && state.wsConnected) {
+  if (mode === 'sim' && state.hardwareSession) {
     toast('Sim auto is disabled on real hardware');
     return;
   }
@@ -1559,12 +1590,10 @@ $('#btnRecToggle').addEventListener('click', () => {
     const surfKey = CLASSES[surfIdx].key;
     const loc = $('#selLoc').value;
     sendWsJson({ type: 'rec_start', surface: surfKey, surface_id: surfIdx, location: loc, target_speed: state.targetSpeed, duration_s: parseInt($('#selDur').value, 10) });
-    state.isRecording = true;
-    updateRecUi();
-    toast(`Recording ${surfKey} @ ${loc} (${state.targetSpeed.toFixed(2)} m/s)`);
+    toast(`Requesting recording ${surfKey} @ ${loc} (${state.targetSpeed.toFixed(2)} m/s)`);
   } else {
     sendWsJson({ type: 'rec_stop_save' });
-    setRunState(2);
+    setRunState(0);
     toast('Saving .NPZ…');
   }
 });
@@ -1600,6 +1629,7 @@ window.addEventListener('keydown', (e) => {
   if (k === 'b') return togglePanel('hide-dock',  '#toggleDockBtn');
   if (k === ' ') {
     e.preventDefault();
+    if (e.repeat) return;
     setRunState(state.runState === 1 ? 2 : 1);
     $('.key-cap[data-key="space"]').classList.add('pressed');
     return;
@@ -1852,7 +1882,7 @@ let loopClosureApplied = false;
 $('#applyLoopClosureBtn').addEventListener('click', (e) => {
   loopClosureApplied = !loopClosureApplied;
   e.currentTarget.classList.toggle('active', loopClosureApplied);
-  toast(loopClosureApplied ? 'Loop closure applied' : 'Showing raw odometry loop');
+  toast('Loop closure requires a measured endpoint; no map correction applied');
 });
 
 // ============================================================================
@@ -2019,7 +2049,18 @@ function drawLine(ctx, arr, w, y0, scale, color, lw = 1.5) {
   ctx.stroke();
 }
 
+function unavailablePlot(id, message) {
+  const { ctx, w, h } = prepCanvas($(id));
+  ctx.fillStyle = CH.text; ctx.textAlign = 'center';
+  ctx.fillText(message, w / 2, h / 2); ctx.textAlign = 'left';
+}
+
 function drawSensorsView() {
+  if (state.hardwareSession && !fresh(state.lastDiagAt)) {
+    for (const id of ['#plotImuTime','#plotImuFft','#plotTofGrid','#plotCurrent','#plotPid','#plotCompassSlip']) unavailablePlot(id, 'Telemetry unavailable or stale');
+    for (const id of ['#imuRmsSub','#fftPeakSub','#tofValidSub','#inaSub','#pidSub','#magSub']) text(id, 'Unavailable');
+    return;
+  }
   { // Accel
     const { ctx, w, h } = prepCanvas($('#plotImuTime'));
     drawGridLines(ctx, w, h);
@@ -2032,6 +2073,10 @@ function drawSensorsView() {
   { // FFT
     const { ctx, w, h } = prepCanvas($('#plotImuFft'));
     drawGridLines(ctx, w, h);
+    if (state.hardwareSession) {
+      unavailablePlot('#plotImuFft', 'Raw 2 kHz FFT not streamed');
+      $('#fftPeakSub').textContent = 'Unavailable';
+    } else {
     const surf = CLASSES[state.npuClass] || CLASSES[0];
     $('#fftPeakSub').textContent = `Peak ~${surf.freq} Hz`;
     const bins = 48, barW = (w - 24) / bins;
@@ -2046,8 +2091,11 @@ function drawSensorsView() {
     ctx.fillText('0 Hz', 12, h - 6);
     ctx.fillText('250', w * 0.48, h - 6);
     ctx.fillText('500 Hz', w - 52, h - 6);
+    }
   }
-  { // ToF
+  if (state.hardwareSession && !fresh(state.lastTofAt)) {
+    unavailablePlot('#plotTofGrid', 'ToF frame unavailable'); text('#tofValidSub', 'Unavailable');
+  } else { // ToF
     const { ctx, w, h } = prepCanvas($('#plotTofGrid'));
     const cw = (w - 16) / 8, ch = (h - 16) / 8;
     let valid = 0;
@@ -2102,7 +2150,32 @@ function drawSensorsView() {
   }
 }
 
+function drawNpuProbabilities() {
+  { // Softmax
+    const { ctx, w, h } = prepCanvas($('#plotNpuProbs'));
+    $('#npuLatencySub').textContent = `${state.npuInferMs.toFixed(2)} ms · RTT ${state.uartRttUs} µs`;
+    const rowH = (h - 18) / 5;
+    for (let c = 0; c < 5; c++) {
+      const p = state.npuProbs[c], y = 10 + c * rowH;
+      ctx.fillStyle = CH.text; ctx.fillText(`${c}:${CLASSES[c].name.slice(0, 9)}`, 10, y + 14);
+      ctx.fillStyle = CH.dim; ctx.fillRect(98, y + 3, w - 154, 14);
+      ctx.fillStyle = c === state.npuClass ? CH.a : 'rgba(255,255,255,0.4)';
+      ctx.fillRect(98, y + 3, (w - 154) * p, 14);
+      ctx.fillStyle = CH.text; ctx.fillText(`${(p * 100).toFixed(1)}%`, w - 48, y + 14);
+    }
+  }
+}
+
 function drawNpuView() {
+  if (state.hardwareSession) {
+    for (const [id, msg] of [['#plotTensorHeatmap','Actual model tensor not streamed'],['#plotCpuThreads','Per-thread utilization not streamed'],['#plotKalmanCell','Per-cell filter history not streamed']]) unavailablePlot(id, msg);
+    const log = $('#cobsHexLog');
+    log.textContent = fresh(state.lastNpuAt) ? 'Raw UART frame bytes are not streamed.' : 'Luckfox telemetry unavailable or stale';
+    text('#uartBwSub', fresh(state.lastNpuAt) ? `RX ${state.cobsRxFrames} · drops ${state.cobsDrops}` : 'Unavailable');
+    if (!fresh(state.lastNpuAt)) { unavailablePlot('#plotNpuProbs','NPU result unavailable or stale'); text('#npuLatencySub','Unavailable'); }
+    else drawNpuProbabilities();
+    return;
+  }
   { // Tensor heatmap
     const { ctx, w, h } = prepCanvas($('#plotTensorHeatmap'));
     const ch = [state.histAx, state.histAy, state.histAz, state.histSpeed, state.histCurrent, state.histSteer];
@@ -2121,19 +2194,7 @@ function drawNpuView() {
       ctx.fillText(`Ch${c} ${names[c]}`, 8, 7 + c * rowH + rowH * 0.65);
     }
   }
-  { // Softmax
-    const { ctx, w, h } = prepCanvas($('#plotNpuProbs'));
-    $('#npuLatencySub').textContent = `${state.npuInferMs.toFixed(2)} ms · RTT ${state.uartRttUs} µs`;
-    const rowH = (h - 18) / 5;
-    for (let c = 0; c < 5; c++) {
-      const p = state.npuProbs[c], y = 10 + c * rowH;
-      ctx.fillStyle = CH.text; ctx.fillText(`${c}:${CLASSES[c].name.slice(0, 9)}`, 10, y + 14);
-      ctx.fillStyle = CH.dim; ctx.fillRect(98, y + 3, w - 154, 14);
-      ctx.fillStyle = c === state.npuClass ? CH.a : 'rgba(255,255,255,0.4)';
-      ctx.fillRect(98, y + 3, (w - 154) * p, 14);
-      ctx.fillStyle = CH.text; ctx.fillText(`${(p * 100).toFixed(1)}%`, w - 48, y + 14);
-    }
-  }
+  drawNpuProbabilities();
   { // Threads
     const { ctx, w, h } = prepCanvas($('#plotCpuThreads'));
     const threads = [
@@ -2169,53 +2230,9 @@ function drawNpuView() {
 }
 
 function drawEvalView() {
-  { // Confusion matrix
-    const { ctx, w, h } = prepCanvas($('#plotConfMatrix'));
-    const mat = [[96, 2, 0, 1, 1], [2, 93, 2, 3, 0], [0, 2, 94, 3, 1], [1, 3, 2, 94, 0], [1, 0, 1, 0, 98]];
-    const s = Math.min((w - 56) / 5, (h - 28) / 5);
-    const ox = (w - s * 5) / 2, oy = (h - s * 5) / 2;
-    ctx.textAlign = 'center';
-    for (let r = 0; r < 5; r++) {
-      for (let c = 0; c < 5; c++) {
-        const v = mat[r][c];
-        ctx.fillStyle = r === c ? `rgba(77,179,128,${v / 115})` : `rgba(255,255,255,${v / 70})`;
-        ctx.fillRect(ox + c * s, oy + r * s, s - 3, s - 3);
-        ctx.fillStyle = r === c ? '#0a0a0a' : '#ededed';
-        ctx.fillText(`${v}%`, ox + c * s + (s - 3) / 2, oy + r * s + (s - 3) * 0.58);
-      }
-    }
-    ctx.textAlign = 'left';
-  }
-  { // Ablation
-    const { ctx, w, h } = prepCanvas($('#plotAblation'));
-    const bars = [
-      ['RF 34-feat', 0.842, 'rgba(255,255,255,0.45)'], ['SVM 34-feat', 0.819, 'rgba(255,255,255,0.45)'],
-      ['CNN 3-ch', 0.761, '#2f7a58'], ['CNN 4-ch +Spd', 0.878, '#3d9468'],
-      ['CNN 5-ch +Cur', 0.934, CH.a], ['CNN 6-ch +|ωz|', 0.951, CH.b],
-    ];
-    const rowH = (h - 16) / bars.length;
-    bars.forEach(([label, f1, col], i) => {
-      const y = 9 + i * rowH;
-      ctx.fillStyle = CH.text; ctx.fillText(label, 10, y + 13);
-      ctx.fillStyle = CH.dim; ctx.fillRect(112, y + 3, w - 166, 13);
-      ctx.fillStyle = col; ctx.fillRect(112, y + 3, (w - 166) * f1, 13);
-      ctx.fillStyle = CH.text; ctx.fillText(f1.toFixed(3), w - 46, y + 13);
-    });
-  }
-  { // Loop closure
-    const { ctx, w, h } = prepCanvas($('#plotLoopClosure'));
-    const pad = 26, sz = Math.min(w, h) - pad * 2, ox = (w - sz) / 2, oy = (h - sz) / 2;
-    ctx.strokeStyle = CH.text; ctx.lineWidth = 1.2; ctx.strokeRect(ox, oy, sz, sz);
-    ctx.strokeStyle = loopClosureApplied ? CH.a : CH.c; ctx.lineWidth = 2.2;
-    const d = loopClosureApplied ? 0 : 18;
-    ctx.beginPath();
-    ctx.moveTo(ox, oy + sz);
-    ctx.lineTo(ox + sz, oy + sz - d * 0.25);
-    ctx.lineTo(ox + sz - d * 0.5, oy - d * 0.4);
-    ctx.lineTo(ox - d * 0.8, oy + d * 0.6);
-    ctx.lineTo(ox + d, oy + sz - d);
-    ctx.stroke();
-  }
+  unavailablePlot('#plotConfMatrix', 'Awaiting measured test dataset');
+  unavailablePlot('#plotAblation', 'Awaiting trained model evaluations');
+  unavailablePlot('#plotLoopClosure', 'Awaiting measured loop-closure experiment');
 }
 
 // ============================================================================
@@ -2387,7 +2404,7 @@ function animate(now) {
     simulationAccumulator -= SIM_STEP_MS;
     try {
       computeWheelCommands(dt);
-      if (!state.wsConnected) stepHardwareTwin(dt);
+      if (!state.hardwareSession) stepHardwareTwin(dt);
       else if (state.runState === 1) state.runElapsedSec += dt;
       updateKitAnimation(dt);
     } catch (err) {
@@ -2484,8 +2501,8 @@ function updateHud() {
   text('#l-npu-ms', `${state.npuInferMs.toFixed(2)} ms / win`);
   text('#l-rtt', `${state.uartRttUs.toLocaleString()} µs`);
   text('#l-cobs', `${state.cobsRxFrames.toLocaleString()} / ${state.cobsDrops}`);
-  text('#l-cpu', `${Math.round(state.lfCpu)}% · ${Math.round(state.lfTemp)} °C`);
-  text('#l-ram', `${state.lfRamMb.toFixed(1)} MB`);
+  text('#l-cpu', `${Number.isFinite(state.lfCpu) ? Math.round(state.lfCpu)+'%' : 'N/A'} · ${Number.isFinite(state.lfTemp) ? Math.round(state.lfTemp)+' °C' : 'N/A'}`);
+  text('#l-ram', Number.isFinite(state.lfRamMb) ? `${state.lfRamMb.toFixed(1)} MB` : 'Unavailable');
 
   const yawDeg = (((state.yaw * 180) / Math.PI) % 360 + 360) % 360;
   const steerShort = Math.abs(state.yawRateGz) > 0.25 ? (state.yawRateGz > 0 ? 'TURN L' : 'TURN R') : 'STRAIGHT';
@@ -2513,6 +2530,18 @@ function updateHud() {
   const sec = Math.floor(state.runElapsedSec);
   text('#dockTimerLabel', `T+${String(Math.floor(sec / 3600)).padStart(2, '0')}:${String(Math.floor((sec % 3600) / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`);
 
+  if (state.hardwareSession) {
+    text('#kpi-uart-bw', fresh(state.lastDiagAt) && state.uartRttUs ? `RTT ${(state.uartRttUs/1000).toFixed(2)} ms` : 'Unavailable');
+    text('#kpi-range', fresh(state.lastTofAt) ? `ToF ${Array.from(state.tofStatus).filter(v => v === 5 || v === 9).length}/64 valid` : 'ToF unavailable');
+    if (!fresh(state.lastDiagAt)) {
+      for (const id of ['#kpi-power','#kpi-batt','#kpi-imu-fifo','#e-imu-rate','#e-imu-temp','#e-dsp-rms','#e-mag','#e-i2c-err','#e-heap','#m-speed','#m-steer','#m-slip','#hudSteer','#l-rtt']) text(id,'Unavailable');
+      for (let i=0;i<4;i++) if (i<state.numWheels) for (const id of [`#wc-pwm-${i}`,`#wc-i-${i}`,`#wc-p-${i}`]) text(id,'Unavailable');
+    } else {
+      for (let i=0;i<state.numWheels;i++) if (!(state.inaMask & (1<<i))) text(`#wc-i-${i}`, `Current N/A · ${state.vWheels[i].toFixed(2)}m/s`);
+    }
+    if (!fresh(state.lastPoseAt)) for (const id of ['#m-xyz','#m-rpy','#hudCoord','#m-zdrift']) text(id,'Unavailable');
+    if (!fresh(state.lastNpuAt)) for (const id of ['#kpi-npu-lat','#l-npu-pred','#l-npu-conf','#l-npu-ms','#l-cobs','#l-cpu','#l-ram']) text(id,'Unavailable');
+  }
   if ($('#view-sensors').classList.contains('active')) drawSensorsView();
   if ($('#view-npu').classList.contains('active'))     drawNpuView();
   if ($('#view-eval').classList.contains('active'))    drawEvalView();

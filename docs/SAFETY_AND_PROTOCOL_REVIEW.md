@@ -85,3 +85,32 @@ g++ -std=c++20 -O2 -pthread -DENABLE_RKNPU2=0 -I luckfox_picopro/daemon/include 
 mkdir -p /tmp/neuma-smoke
 /tmp/neuma_daemon --self-test --out /tmp/neuma-smoke
 ```
+
+## Third pass: confirmed telemetry, data integrity and regression coverage
+
+* STOP has a separate sticky cross-core flag so a later packet cannot replace
+  a pending stop in the one-entry command queue. CPU-load status uses 255
+  (unavailable) instead of an invented percentage.
+* The browser bridge accepts a new arm request only with direct ESP32 diagnostics
+  no more than 500 ms old. It holds RUN until a fresh reported PAUSED state
+  follows successful arm-packet transmission. Device clock reversal, reported
+  STOP, timeout, lease loss and socket errors remove authorization. This is a
+  non-cryptographic reported-state check, not a nonce-bound acknowledgment.
+* Standalone UDP logger also waits for reported PAUSED before sending RUN and
+  stops on missing diagnostics, reboot indications or subsequent disarm. Neither
+  logger nor bridge automatically rearms. Do not run both against the same rover.
+* Dashboard prevents RUN before confirmation, clears held controls on stop,
+  distinguishes disconnected hardware from the twin and does not append demo
+  samples to a live map. To connect after a demo, first clear the demo map or
+  export then clear it. Reload to return to the twin after a hardware session.
+  FFT, exact tensor, per-thread CPU, UART hex, and filter history plots are
+  unavailable unless actually streamed; experimental results remain blank
+  until measured. The current map viewport and transport protocol are retained.
+* Luckfox reports freshness of pose and NPU output separately, and missing
+  system-health measurements are null. Direct ESP32 diagnostics take precedence.
+* Recorder validates length, refuses replacement of an active recording,
+  detaches before background save and uses a unique filename plus atomic replace.
+  Both offline pipelines reset the filter at timestamp discontinuities; training
+  skips raw files without measured speed/current/gyro/timestamp context.
+* New host tests cover arm acknowledgment, clock reversal, stale diagnostics,
+  sample gaps and filter reset. These are not hardware-in-the-loop tests.

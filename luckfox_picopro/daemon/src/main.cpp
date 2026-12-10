@@ -61,17 +61,18 @@ static void read_luckfox_system_health(float& cpu_load_pct, float& temp_c, float
     uint64_t user = 0, nice = 0, sys = 0, idle = 0, iowait = 0, irq = 0, softirq = 0;
     if (fstat >> cpu_lbl >> user >> nice >> sys >> idle >> iowait >> irq >> softirq) {
         uint64_t total = user + nice + sys + idle + iowait + irq + softirq;
+        uint64_t idle_total = idle + iowait;
         uint64_t diff_total = total - prev_total;
-        uint64_t diff_idle  = idle - prev_idle;
-        if (diff_total > 0) {
+        uint64_t diff_idle  = idle_total - prev_idle;
+        if (prev_total && total > prev_total && idle_total >= prev_idle && diff_idle <= diff_total) {
             cpu_load_pct = 100.0f * static_cast<float>(diff_total - diff_idle) / static_cast<float>(diff_total);
         }
         prev_total = total;
-        prev_idle  = idle;
+        prev_idle  = idle_total;
     }
 
     std::ifstream ftemp("/sys/class/thermal/thermal_zone0/temp");
-    int millideg = 42000;
+    int millideg = 0;
     if (ftemp >> millideg) {
         temp_c = static_cast<float>(millideg) / 1000.0f;
     }
@@ -79,8 +80,10 @@ static void read_luckfox_system_health(float& cpu_load_pct, float& temp_c, float
     std::ifstream fmem("/proc/meminfo");
     std::string key, unit;
     uint64_t val_kb = 0;
-    while (fmem >> key >> val_kb >> unit) {
-        if (key == "MemAvailable:") {
+    std::string line;
+    while (std::getline(fmem, line)) {
+        std::istringstream fields(line);
+        if (fields >> key >> val_kb >> unit && key == "MemAvailable:") {
             free_ram_mb = static_cast<float>(val_kb) / 1024.0f;
             break;
         }
@@ -276,6 +279,11 @@ int main(int argc, char** argv) {
     ClassificationEvent latest_ev{};
     PosePayload         latest_pose{};
     SysDiagPayload      latest_esp_diag{};
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point last_pose_rx{}, last_npu_result{};
+    auto is_fresh = [](Clock::time_point t) {
+        return t != Clock::time_point{} && Clock::now() - t <= std::chrono::milliseconds(500);
+    };
 
     uint16_t tx_seq = 0;
     std::atomic<uint32_t> crc_drops{0}, rx_windows{0}, rx_poses{0}, rx_tofs{0}, rx_diags{0};
@@ -302,6 +310,7 @@ int main(int argc, char** argv) {
                 mapper.ingestClassification(ev);
                 std::lock_guard<std::mutex> lk(state_mutex);
                 latest_ev = ev;
+                last_npu_result = Clock::now();
             }
         }
     });
@@ -313,17 +322,20 @@ int main(int argc, char** argv) {
 
         while (g_running.load()) {
             usleep(100000); // 10 Hz
-            float lf_cpu = 0.0f, lf_temp = 42.0f, lf_ram = 96.0f;
+            float lf_cpu = NAN, lf_temp = NAN, lf_ram = NAN;
             read_luckfox_system_health(lf_cpu, lf_temp, lf_ram);
 
             ClassificationEvent ev_copy{};
             PosePayload         pose_copy{};
             SysDiagPayload      diag_copy{};
+            bool pose_fresh = false, npu_fresh = false;
             {
                 std::lock_guard<std::mutex> lk(state_mutex);
                 ev_copy   = latest_ev;
                 pose_copy = latest_pose;
                 diag_copy = latest_esp_diag;
+                pose_fresh = is_fresh(last_pose_rx);
+                npu_fresh = is_fresh(last_npu_result);
             }
 
             auto deltas = mapper.popDirtyCells(32);
@@ -331,15 +343,17 @@ int main(int argc, char** argv) {
             if (udp_sock >= 0) {
                 std::ostringstream ss;
                 ss << "{\"type\":\"neuma_dual_telemetry\","
+                   << "\"pose_fresh\":" << (pose_fresh ? "true" : "false") << ","
+                   << "\"npu_fresh\":" << (npu_fresh ? "true" : "false") << ","
                    << "\"npu_class\":" << static_cast<int>(ev_copy.class_id) << ","
                    << "\"npu_conf\":" << safe_num(ev_copy.confidence) << ","
                    << "\"npu_ms\":" << safe_num(ev_copy.infer_time_ms) << ","
                    << "\"probs\":[" << safe_num(ev_copy.probs[0]) << "," << safe_num(ev_copy.probs[1]) << ","
                    << safe_num(ev_copy.probs[2]) << "," << safe_num(ev_copy.probs[3]) << ","
                    << safe_num(ev_copy.probs[4]) << "],"
-                   << "\"lf_cpu\":" << safe_num(lf_cpu) << ","
-                   << "\"lf_temp\":" << safe_num(lf_temp) << ","
-                   << "\"lf_ram_mb\":" << safe_num(lf_ram) << ","
+                   << "\"lf_cpu\":" << (std::isfinite(lf_cpu) ? std::to_string(lf_cpu) : "null") << ","
+                   << "\"lf_temp\":" << (std::isfinite(lf_temp) ? std::to_string(lf_temp) : "null") << ","
+                   << "\"lf_ram_mb\":" << (std::isfinite(lf_ram) ? std::to_string(lf_ram) : "null") << ","
                    << "\"rx_win\":" << rx_windows.load() << ","
                    << "\"rx_pose\":" << rx_poses.load() << ","
                    << "\"rx_tof\":" << rx_tofs.load() << ","
@@ -471,7 +485,11 @@ int main(int argc, char** argv) {
                                     mapper.ingestPose(p);
                                     {
                                         std::lock_guard<std::mutex> lk(state_mutex);
-                                        latest_pose = p;
+                                        if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z) &&
+                                            std::isfinite(p.yaw) && std::isfinite(p.pitch) && std::isfinite(p.roll)) {
+                                            latest_pose = p;
+                                            last_pose_rx = Clock::now();
+                                        }
                                     }
                                     rx_poses++;
                                 } else if (type == MsgType::TOF && pl_len == sizeof(TofPayload)) {

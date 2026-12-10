@@ -16,6 +16,7 @@ import os
 import socket
 import struct
 import time
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -100,6 +101,8 @@ class SteeringAwareRecorder:
             raise ValueError("Invalid recording path component")
         if not 0 <= surface_id < 5 or not math.isfinite(target_speed) or not 0 <= target_speed <= 0.8 or not 1 <= duration_s <= 3600:
             raise ValueError("Invalid recording parameters")
+        if self.active:
+            raise ValueError("Recording already active; save it first")
         self.reset()
         self.active       = True
         self.surface      = surface
@@ -112,6 +115,8 @@ class SteeringAwareRecorder:
     def append_imu_batch(self, payload: bytes, cmd_vl: float, cmd_vr: float, run_state: int):
         # Only record when actively running (run_state == 1) and not paused
         if not self.active or self.paused or run_state != 1:
+            return
+        if len(payload) != STRUCT_IMU_HDR.size + 32 * STRUCT_IMU_SMP.size:
             return
         ts0, dt_us, count, _surf_id, vl, vr, cur_ema, batt = STRUCT_IMU_HDR.unpack_from(payload, 0)
         if not 1 <= count <= 32 or dt_us != 500 or _surf_id != self.surface_id or not all(map(math.isfinite, (vl, vr, cur_ema, batt))):
@@ -160,15 +165,16 @@ class SteeringAwareRecorder:
         steer_pct = round(100.0 * self.steer_samples / n, 1) if n > 0 else 0.0
         self.active = False
 
-        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f") + "_" + uuid.uuid4().hex[:8]
         spd_tag = f"{self.target_speed:.2f}".replace(".", "")
         out_dir = DATASET_ROOT / self.location / self.surface
         out_dir.mkdir(parents=True, exist_ok=True)
         fname = f"{self.surface}_{self.location}_v{spd_tag}_{stamp}.npz"
         fpath = out_dir / fname
 
+        temp_path = fpath.with_suffix(".tmp.npz")
         np.savez_compressed(
-            fpath,
+            temp_path,
             surface=np.array(self.surface),
             surface_id=np.int32(self.surface_id),
             location=np.array(self.location),
@@ -191,6 +197,7 @@ class SteeringAwareRecorder:
             cmd_omega_rad_s=np.asarray(self.cmd_omega, dtype=np.float32),
             is_turning=np.asarray(self.is_turning, dtype=np.uint8),
         )
+        os.replace(temp_path, fpath)
         print(f"[REC] Saved {fpath} ({n} samples @ 2 kHz, {steer_pct}% steering)")
         return {"type": "rec_saved", "filename": str(fpath.relative_to(DATASET_ROOT)), "raw_samples": n, "steer_pct": steer_pct}
 
@@ -209,13 +216,20 @@ CMD_STATE = {
 COMMAND_OWNER = None
 LAST_COMMAND = 0.0
 ARM_REQUESTED = False
+ARM_CONFIRMED = False
+ARM_SENT = False
+ARM_REQUEST_TIME = 0.0
+LAST_DIAG = 0.0
+LAST_DIAG_TS = None
+REPORTED_RUN_STATE = 0
+DIAG_TIMEOUT_SECONDS = 0.5
 COMMAND_LEASE_SECONDS = 0.25
 esp_sock = lf_sock = None
 
 def disarm_commands():
-    global ARM_REQUESTED
+    global ARM_REQUESTED, ARM_CONFIRMED, ARM_SENT
     was_active = ARM_REQUESTED or CMD_STATE["logging_state"] != 0
-    ARM_REQUESTED = False
+    ARM_REQUESTED = ARM_CONFIRMED = ARM_SENT = False
     CMD_STATE.update(logging_state=0, v_left=0.0, v_right=0.0, clear_estop=0)
 
     if was_active and esp_sock is not None:
@@ -224,11 +238,60 @@ def disarm_commands():
         except OSError:
             pass
 
-async def save_recording():
+def update_reported_state(timestamp_us, run_state, now):
+    global LAST_DIAG, LAST_DIAG_TS, REPORTED_RUN_STATE, ARM_CONFIRMED
+    if run_state not in (0, 1, 2):
+        return False
+    if LAST_DIAG_TS is not None and timestamp_us <= LAST_DIAG_TS:
+        # A backwards device clock may be a reboot; never retain arm authorization.
+        if timestamp_us < LAST_DIAG_TS:
+            disarm_commands()
+            LAST_DIAG_TS = timestamp_us
+            LAST_DIAG = 0.0
+        return False
+    LAST_DIAG_TS, LAST_DIAG, REPORTED_RUN_STATE = timestamp_us, now, run_state
+    if ARM_REQUESTED and ARM_SENT and not ARM_CONFIRMED and run_state == 2:
+        ARM_CONFIRMED = True
+    elif ARM_CONFIRMED and run_state == 0:
+        disarm_commands()
+    return True
+
+
+def telemetry_fresh(now):
+    return LAST_DIAG > 0 and 0 <= now - LAST_DIAG <= DIAG_TIMEOUT_SECONDS
+
+
+def handle_owner_command(command, now):
+    global ARM_REQUESTED, ARM_CONFIRMED, ARM_REQUEST_TIME, ARM_SENT
+    if command["logging_state"] == 0 or not telemetry_fresh(now):
+        disarm_commands()
+    elif command["clear_estop"] == 0xA1:
+        ARM_REQUESTED, ARM_CONFIRMED, ARM_REQUEST_TIME, ARM_SENT = True, False, now, False
+        CMD_STATE.update(command)
+    elif ARM_REQUESTED:
+        if command["logging_state"] == 1 and not ARM_CONFIRMED:
+            # A RUN command cannot supersede a pending zero-speed arm handshake.
+            return
+        if command["logging_state"] == 2:
+            command["clear_estop"] = CMD_STATE["clear_estop"]
+        CMD_STATE.update(command)
+    else:
+        disarm_commands()
+
+
+def detach_recording():
     global RECORDER
     old = RECORDER
-    old.active = False
     RECORDER = SteeringAwareRecorder()
+    old.active = False
+    return old
+
+async def save_recording(old):
+    if not old.ts_us:
+        old.active = False
+        await broadcast({"type": "rec_error", "message": "No measured samples; nothing saved"})
+        return
+    old.active = False
     try:
         saved = await asyncio.to_thread(old.stop_and_save)
         await broadcast(saved)
@@ -273,17 +336,20 @@ async def broadcast(payload_dict: dict):
 
 async def esp32_cmd_heartbeat_loop():
     """Sends LaptopCmdPacket at 20 Hz (50 ms) to satisfy the ESP32-S3 300 ms watchdog."""
+    global ARM_SENT
     while True:
         await asyncio.sleep(0.05)
-        if COMMAND_OWNER not in CLIENTS or time.monotonic() - LAST_COMMAND > COMMAND_LEASE_SECONDS:
+        now = time.monotonic()
+        if (COMMAND_OWNER not in CLIENTS or now - LAST_COMMAND > COMMAND_LEASE_SECONDS
+                or not telemetry_fresh(now)
+                or (ARM_REQUESTED and not ARM_CONFIRMED and now - ARM_REQUEST_TIME > DIAG_TIMEOUT_SECONDS)):
             disarm_commands()
 
         # Disarm before any potentially slow dataset processing.
         if RECORDER.active and RECORDER.duration_s > 0:
             if time.monotonic() - RECORDER.t_start >= RECORDER.duration_s:
                 disarm_commands()
-                RECORDER.active = False
-                asyncio.create_task(save_recording())
+                asyncio.create_task(save_recording(detach_recording()))
 
         st = CMD_STATE["logging_state"]
         vl = CMD_STATE["v_left"] if st == 1 else 0.0
@@ -298,8 +364,10 @@ async def esp32_cmd_heartbeat_loop():
 
         try:
             esp_sock.sendto(pkt, (ESP32_IP, ESP32_PORT))
+            if clear_flag == 0xA1 and USE_EXTENDED_13B_CMD:
+                ARM_SENT = True
         except OSError:
-            pass
+            disarm_commands()
 
 
 async def udp_rx_loop():
@@ -322,17 +390,21 @@ async def udp_rx_loop():
             payload  = data[5:-2]
 
             if msg_type == MSG_IMU_RAW and len(payload) == 412:
-                RECORDER.append_imu_batch(payload, CMD_STATE["v_left"], CMD_STATE["v_right"], CMD_STATE["logging_state"])
+                RECORDER.append_imu_batch(payload, CMD_STATE["v_left"], CMD_STATE["v_right"], REPORTED_RUN_STATE if telemetry_fresh(time.monotonic()) else 0)
             elif msg_type == MSG_POSE and len(payload) == 40:
                 ts, x, y, z, yaw, pitch, roll, spd, slip = STRUCT_POSE.unpack(payload)
+                if not all(map(math.isfinite, (x, y, z, yaw, pitch, roll, spd, slip))):
+                    continue
                 await broadcast({"type": "esp32_pose", "x": x, "y": y, "z": z, "yaw": yaw, "pitch": pitch, "roll": roll, "speed": spd, "slip": slip})
             elif msg_type == MSG_TOF and len(payload) == 203:
                 vals = STRUCT_TOF.unpack(payload)
                 await broadcast({"type": "esp32_tof", "dist_mm": list(vals[1:65]), "status": list(vals[65:129]), "us100_mm": vals[129], "us100_temp": vals[130]})
             elif msg_type == MSG_SYS_DIAG and len(payload) == 196:
                 v = STRUCT_SYS_DIAG.unpack(payload)
+                if not all(math.isfinite(x) for x in v) or not update_reported_state(v[0], v[2], time.monotonic()):
+                    continue
                 await broadcast({
-                    "type": "esp32_sys_diag",
+                    "type": "esp32_sys_diag", "timestamp_us": v[0], "arm_confirmed": ARM_CONFIRMED,
                     "mode2": v[1], "run_state": v[2], "surf_id": v[3], "num_wheels": v[4],
                     "batt_v": v[5], "ina_amps": list(v[6:10]), "cur_ema": v[10], "power_w": v[11],
                     "pcnt": list(v[12:16]), "v_wheels": list(v[16:20]),
@@ -380,17 +452,7 @@ async def ws_handler(websocket):
                         disarm_commands()
                         COMMAND_OWNER = websocket
                     if COMMAND_OWNER is websocket:
-                        if command["logging_state"] == 0:
-                            disarm_commands()
-                        elif command["clear_estop"] == 0xA1:
-                            ARM_REQUESTED = True
-                            CMD_STATE.update(command)
-                        elif ARM_REQUESTED:
-                            if command["logging_state"] == 2:
-                                command["clear_estop"] = CMD_STATE["clear_estop"]
-                            CMD_STATE.update(command)
-                        else:
-                            disarm_commands()
+                        handle_owner_command(command, time.monotonic())
                         LAST_COMMAND = time.monotonic()
                     continue
                 if COMMAND_OWNER is not websocket:
@@ -419,7 +481,7 @@ async def ws_handler(websocket):
                 await broadcast(RECORDER.status_dict())
             elif t == "rec_stop_save":
                 disarm_commands()
-                await save_recording()
+                await save_recording(detach_recording())
     except (ValueError, TypeError, OverflowError, OSError) as exc:
         print(f"[WS] Rejected request: {exc}")
     finally:

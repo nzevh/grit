@@ -30,6 +30,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy import signal, stats
+from sample_continuity import contiguous_ranges
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import classification_report, confusion_matrix, f1_score
 from sklearn.model_selection import GroupKFold
@@ -174,34 +175,42 @@ def load_all_runs(data_dir: Path, trim_samples: int = TRIM_SAMPLES) -> WindowDat
                 print(f"[WARN] Skipping too-short run {fp.name} ({n_total} samples)")
                 continue
 
-            # Apply exact ESP-DSP 5 Hz Butterworth HPF over full run before trimming
-            ax_hp = apply_esp_dsp_hpf(ax_raw)
-            ay_hp = apply_esp_dsp_hpf(ay_raw)
-            az_hp = apply_esp_dsp_hpf(az_raw)
-
-            v_left = np.asarray(d["v_left_m_s"], dtype=np.float32) if "v_left_m_s" in d else np.full(n_total, tgt_speed, dtype=np.float32)
-            v_right = np.asarray(d["v_right_m_s"], dtype=np.float32) if "v_right_m_s" in d else np.full(n_total, tgt_speed, dtype=np.float32)
-            cur_ema = np.asarray(d["current_ema_a"], dtype=np.float32) if "current_ema_a" in d else np.full(n_total, 0.35, dtype=np.float32)
-
-            if "gz_rad_s" in d:
-                gz = np.asarray(d["gz_rad_s"], dtype=np.float32)
-            else:
-                # Fallback if older logger omitted gyro Z: derive yaw rate from differential wheel speeds
-                gz = (v_right - v_left) / TRACK_WIDTH_M
+            required = ("timestamp_us", "v_left_m_s", "v_right_m_s", "current_ema_a", "gz_rad_s")
+            if not all(k in d for k in required):
+                print(f"[WARN] Missing measured 6-channel context in {fp.name}; skipping")
+                continue
+            ts = np.asarray(d["timestamp_us"])
+            v_left = np.asarray(d["v_left_m_s"], dtype=np.float32)
+            v_right = np.asarray(d["v_right_m_s"], dtype=np.float32)
+            cur_ema = np.asarray(d["current_ema_a"], dtype=np.float32)
+            gz = np.asarray(d["gz_rad_s"], dtype=np.float32)
+            arrays = (ts, ax_raw, ay_raw, az_raw, v_left, v_right, cur_ema, gz)
+            if any(arr.shape != (n_total,) or not np.isfinite(arr).all() for arr in arrays):
+                print(f"[WARN] Invalid raw array shape or value in {fp.name}; skipping")
+                continue
+            ax_hp, ay_hp, az_hp = (np.empty(n_total, dtype=np.float32) for _ in range(3))
+            ranges = list(contiguous_ranges(ts))
+            for first, last in ranges:
+                for src, dst in ((ax_raw, ax_hp), (ay_raw, ay_hp), (az_raw, az_hp)):
+                    dst[first:last] = apply_esp_dsp_hpf(src[first:last])
 
             cmd_vl = np.asarray(d["cmd_v_left_m_s"], dtype=np.float32) if "cmd_v_left_m_s" in d else v_left
             cmd_vr = np.asarray(d["cmd_v_right_m_s"], dtype=np.float32) if "cmd_v_right_m_s" in d else v_right
             turn_arr = np.asarray(d["is_turning"], dtype=np.uint8) if "is_turning" in d else None
+
+            optional = (cmd_vl, cmd_vr) + ((turn_arr,) if turn_arr is not None else ())
+            if any(arr.shape != (n_total,) or not np.isfinite(arr).all() for arr in optional):
+                continue
 
             # Trim 1.0 s from both ends if run is long enough; otherwise trim 10%
             trim = trim_samples if n_total > (2 * trim_samples + WIN_LEN * 2) else min(256, n_total // 10)
             s_idx = trim
             e_idx = n_total - trim
 
-            for start in range(s_idx, e_idx - WIN_LEN + 1, HOP_LEN):
+            starts = (start for first, last in ranges
+                      for start in range(max(first, s_idx), min(last, e_idx)-WIN_LEN+1, HOP_LEN))
+            for start in starts:
                 end = start + WIN_LEN
-                if "timestamp_us" in d and np.any(np.diff(d["timestamp_us"][start:end]) != 500):
-                    continue
                 mean_spd = float(abs(0.5 * (v_left[end-1] + v_right[end-1])))
                 mean_cur = float(cur_ema[end-1])
                 mean_abs_gz = float(np.mean(np.abs(gz[end-HOP_LEN:end])))

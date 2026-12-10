@@ -15,6 +15,7 @@ import time
 from datetime import datetime
 import numpy as np
 from scipy import signal
+from sample_continuity import contiguous_ranges
 
 SURFACE_MAP = {
     "tile": 0,
@@ -69,36 +70,31 @@ def build_float32_windows_from_raw_imu(raw_accel_g: np.ndarray, raw_speed: np.nd
     and slices 256-sample windows with a 128-sample hop (trimming 1 second off both ends).
     """
     n_samples = raw_accel_g.shape[0]
-    if n_samples < 4500:  # Need >2.25s to trim 1s (2000 samples) off each end
-        trim = 0
-    else:
-        trim = 2000
-
+    if (raw_accel_g.shape != (n_samples, 3) or raw_gyro_rad_s.shape != (n_samples, 3)
+            or any(arr.shape != (n_samples,) for arr in (raw_speed, raw_current, raw_ts_us))):
+        raise ValueError("Raw IMU/context arrays have inconsistent shapes")
+    if not all(np.isfinite(arr).all() for arr in (raw_accel_g, raw_speed, raw_current, raw_gyro_rad_s)):
+        raise ValueError("Non-finite measured samples")
     b, a = esp_dsp_biquad_hpf_coeffs(5.0, 2000.0)
-    hp_accel = np.zeros_like(raw_accel_g, dtype=np.float32)
-    for c in range(3):
-        hp_accel[:, c] = signal.lfilter(b, a, raw_accel_g[:, c]).astype(np.float32)
-
-    # Slice after trimming 1 second off start and end
-    end_idx = n_samples - trim
     win_list, ts_list = [], []
-    for start in range(trim, end_idx - 256 + 1, 128):
-        stop = start + 256
-        if np.any(np.diff(raw_ts_us[start:stop]) != 500):
+    for first, last in contiguous_ranges(raw_ts_us):
+        segment = raw_accel_g[first:last]
+        if len(segment) < 256:
             continue
-        spd_mean = float(abs(raw_speed[stop - 1]))
-        cur_mean = float(raw_current[stop - 1])
-        yaw_mean = float(np.mean(np.abs(raw_gyro_rad_s[stop-128:stop, 2])))
-        w_f32 = np.vstack([
-            hp_accel[start:stop, 0],
-            hp_accel[start:stop, 1],
-            hp_accel[start:stop, 2],
-            np.full(256, spd_mean, dtype=np.float32),
-            np.full(256, cur_mean, dtype=np.float32),
-            np.full(256, yaw_mean, dtype=np.float32),
-        ])
-        win_list.append(w_f32)
-        ts_list.append(raw_ts_us[stop - 1])
+        # Reset IIR history at each discontinuity, just like the firmware.
+        hp = signal.lfilter(b, a, segment, axis=0).astype(np.float32)
+        trim = 2000 if len(segment) >= 4500 else 0
+        for offset in range(trim, len(segment) - trim - 256 + 1, 128):
+            start = first + offset
+            stop = start + 256
+            w_f32 = np.vstack([
+                hp[offset:offset+256].T,
+                np.full(256, abs(raw_speed[stop-1]), dtype=np.float32),
+                np.full(256, raw_current[stop-1], dtype=np.float32),
+                np.full(256, np.mean(np.abs(raw_gyro_rad_s[stop-128:stop, 2])), dtype=np.float32),
+            ])
+            win_list.append(w_f32)
+            ts_list.append(raw_ts_us[stop-1])
 
     if not win_list:
         return np.empty((0, 6, 256), dtype=np.float32), np.empty((0,), dtype=np.uint64)
@@ -213,8 +209,12 @@ def run_live_udp_logger(args):
     crc_errors = 0
     seq_gaps = 0
     last_seq = None
-    start_time = time.time()
+    start_time = time.monotonic()
     last_cmd_time = 0.0
+    last_diag_time = 0.0
+    last_diag_ts = None
+    armed = False
+    saw_running = False
 
     accel_scale = 16.0 / 32768.0
     gyro_scale  = (2000.0 / 32768.0) * (np.pi / 180.0)
@@ -225,27 +225,29 @@ def run_live_udp_logger(args):
     try:
         # One deliberate arm request at zero speed; do not automatically rearm.
         sock.sendto(build_laptop_cmd(2, surf_id, 0, 0, clear_estop=0xA1), esp_addr)
-        time.sleep(0.1)
         while True:
-            now = time.time()
+            now = time.monotonic()
             elapsed = now - start_time
             if elapsed >= args.duration:
                 break
 
+            if (not armed and elapsed > 0.5) or (armed and now - last_diag_time > 0.5):
+                print("\n[STOP] Missing arm confirmation or stale telemetry")
+                break
             if now - last_cmd_time >= 0.10:
                 last_cmd_time = now
                 try:
-                    sock.sendto(build_laptop_cmd(1, surf_id, args.speed, args.speed, mode_cmd=0), esp_addr)
+                    sock.sendto(build_laptop_cmd(1 if armed else 2, surf_id, args.speed if armed else 0, args.speed if armed else 0, mode_cmd=0), esp_addr)
                 except OSError:
-                    pass
+                    break
 
-            while True:
+            for _ in range(128):
                 try:
-                    data, _ = sock.recvfrom(2048)
+                    data, source = sock.recvfrom(2048)
                 except BlockingIOError:
                     break
 
-                if len(data) < 7 or data[0] != 0x5A:
+                if source[0] != args.esp_ip or len(data) < 7 or data[0] != 0x5A:
                     continue
 
                 rx_crc = struct.unpack_from("<H", data, len(data) - 2)[0]
@@ -255,16 +257,42 @@ def run_live_udp_logger(args):
 
                 msg_type = data[1]
                 seq = struct.unpack_from("<H", data, 3)[0]
-                if last_seq is not None and ((seq - last_seq) & 0xFFFF) > 1:
-                    seq_gaps += ((seq - last_seq) & 0xFFFF) - 1
-                last_seq = seq
+                if last_seq is not None:
+                    delta = (seq - last_seq) & 0xFFFF
+                    if 1 < delta < 0x8000:
+                        seq_gaps += delta - 1
+                    if 0 < delta < 0x8000:
+                        last_seq = seq
+                else:
+                    last_seq = seq
                 payload = data[5:-2]
 
+                if msg_type == MSG_SYS_DIAG and len(payload) == 196:
+                    diag_ts, _, run_state = struct.unpack_from("<QBB", payload)
+                    if last_diag_ts is not None and diag_ts <= last_diag_ts:
+                        if diag_ts < last_diag_ts:
+                            raise KeyboardInterrupt("ESP32 clock reversed")
+                        continue
+                    last_diag_ts, last_diag_time = diag_ts, time.monotonic()
+                    if run_state == 2 and not armed:
+                        armed = True
+                    elif run_state == 1 and armed:
+                        saw_running = True
+                    elif armed and (run_state == 0 or (saw_running and run_state != 1)):
+                        raise KeyboardInterrupt("ESP32 disarmed or paused")
+                    continue
+
+                if not saw_running:
+                    continue
                 if msg_type == MSG_IMU_RAW and len(payload) == 412:
-                    first_ts, dt_us, count, _ = struct.unpack_from("<QHBB", payload, 0)
+                    first_ts, dt_us, count, batch_surface = struct.unpack_from("<QHBB", payload, 0)
                     v_l, v_r, cur_ema, batt_v = struct.unpack_from("<ffff", payload, 12)
+                    if dt_us != 500 or not 1 <= count <= 32 or batch_surface != surf_id or not np.isfinite([v_l,v_r,cur_ema,batt_v]).all():
+                        continue
+                    if raw_imu_ts and first_ts <= raw_imu_ts[-1]:
+                        continue
                     batt_volts_last = batt_v
-                    samples_i16 = np.frombuffer(payload, dtype=np.int16, count=32 * 6, offset=28).reshape((32, 6))
+                    samples_i16 = np.frombuffer(payload, dtype="<i2", count=32 * 6, offset=28).reshape((32, 6))
                     n_valid = min(int(count), 32)
                     for k in range(n_valid):
                         raw_imu_ts.append(first_ts + k * dt_us)
@@ -287,7 +315,7 @@ def run_live_udp_logger(args):
 
                 elif msg_type == MSG_TOF and len(payload) == 203:
                     ts_us = struct.unpack_from("<Q", payload, 0)[0]
-                    dists = np.frombuffer(payload, dtype=np.uint16, count=64, offset=8).copy()
+                    dists = np.frombuffer(payload, dtype="<u2", count=64, offset=8).copy()
                     status = np.frombuffer(payload, dtype=np.uint8, count=64, offset=136).copy()
                     us100_mm, us100_temp = struct.unpack_from("<Hb", payload, 200)
                     tof_ts_list.append(ts_us)
