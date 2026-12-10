@@ -1,8 +1,8 @@
 # NEUMA Mission Control Desktop
 
-Godot project root: `luckfox_picopro/dashboard`. This first migration milestone
-is a native, monitoring-only digital twin, not yet a replacement for every
-web-dashboard feature. The original HTML/JS/CSS and workers are unchanged under
+Godot project root: `luckfox_picopro/dashboard`. Milestone 2 brings the original web dashboard
+layout into the native, monitoring-only digital twin. It is not yet a
+replacement for hardware command and recording features. The original HTML/JS/CSS and workers are unchanged under
 `web/`.
 
 ## Quick start (development)
@@ -22,7 +22,9 @@ try Forward+ with the editor's renderer selector on supported GPUs.
 The application opens in synthetic DEMO mode, displaying 6,400 classified
 5 cm cells across 4 x 4 m. The data store supports a 20 x 20 m map (400 x 400).
 Right-drag orbits, mouse wheel zooms, left-click inspects a measured cell.
-Use the mode selector, 3D-details switch, camera buttons and CSV/PLY export.
+Use the six render modes, surface/voxel toggle, High/Medium/Low quality,
+camera buttons, and CSV/PLY export. Keys 1–4 switch workspaces; L/R/B
+toggle the map panels; Space pauses the synthetic demo.
 
 ## Live monitoring
 
@@ -44,7 +46,10 @@ Use the mode selector, 3D-details switch, camera buttons and CSV/PLY export.
 ## Native C++ acceleration (optional)
 
 The app works without the extension. With it, chunk corner-height calculation
-uses C++20; GDScript still performs scene construction and GPU uploads.
+uses C++20 on a background worker; GDScript performs scene construction
+and GPU uploads on the main thread. The fallback builds up to four dirty chunks
+per frame. High-detail meshes switch to simplified variants with distance;
+low quality hides procedural detail while preserving measured terrain.
 
 Prerequisites: Python, SCons, Git and a C++20 compiler (GCC on Linux, MSVC
 developer tools on Windows). The build scripts fetch pinned godot-cpp
@@ -90,14 +95,20 @@ g++ -std=c++20 -O2 -Inative/include native/test_grid.cpp -o /tmp/neuma-test
 
 The smoke test covers invalid data, grid bounds, class changes, dirty chunks,
 shared edges, actual mesh instances, live message handling, UDP loopback, and
-CSV/PLY exports. The PLY export is a Z-up measured cell-center point cloud,
-not the old continuous surface PLY exporter. CSV contains measured cell values.
+CSV/PLY exports. The UI PLY export is a binary little-endian Z-up continuous surface, two
+triangles per observed cell with shared corners. The point-cloud export remains
+available through export_map. PLY import reads ASCII/little-endian vertices
+and bins them into 5 cm unknown-class cells (it does not preserve imported faces).
+CSV contains measured cell values.
 Decorative meshes are never exported as measurements.
 
 ## Organization
 
 - `scenes/main.tscn`: native desktop scene.
-- `scripts/main.gd`: interface, camera, rover, telemetry routing and exports.
+- `scripts/main.gd`: camera, rover, telemetry routing and exports.
+- `scripts/dashboard_ui.gd`: original web layout, native controls and telemetry.
+- `scripts/dashboard_plot.gd`: native diagnostic plot widgets.
+- `scripts/terrain_pbr.gdshader`: procedural class-dependent roughness and grain.
 - `scripts/terrain_grid.gd`: typed cell arrays and dirty tracking.
 - `scripts/terrain_renderer.gd`: 1 m chunks, continuous terrain and MultiMesh.
 - `scripts/terrain_assets.gd`: deterministic real triangle meshes for 5 classes.
@@ -106,17 +117,36 @@ Decorative meshes are never exported as measurements.
 - `addons/neuma_native/`: optional extension manifest template.
 - `tests/`, `tools/`: tests and reproducible build commands.
 
-## Current limitations / next milestones
+## Milestone 2: web UI parity and terrain
 
-1. Port remaining diagnostic plots, NPU and experiments panels.
-2. Improve rover geometry with the actual chassis GLB and wheel animation.
-3. Add PBR texture assets, advanced LOD and native worker-thread mesh buffers.
-4. Compare GPU frame times on the same hardware and telemetry replay as the web UI.
-5. Restore PLY mesh import/export and model loading parity.
-6. Port data recording (including NPZ) and the native command service only after
-   packet, timeout, watchdog and emergency-stop simulation and hardware-in-loop
-   tests. The existing web dashboard is still the control/recording interface.
-7. Add firmware-level delta recovery and uncertainty fields as a separate change.
+The four workspaces, KPI strip, map sidebars, rendering controls, bottom dock,
+dark palette and original diagnostic card headings follow the original web UI.
+IBM Plex Sans/Mono are used when installed, with local font fallbacks. The
+native controls are not pixel-verified against the browser yet.
 
-The realistic appearance is synthetic: sensor values determine the measured
-height and classification, not the exact placement of grass or gravel.
+Live charts are based on received packets (not fabricated 2 kHz samples).
+FFT and input tensor are not available through the existing telemetry protocol;
+experiment plots remain empty until validated datasets are supplied. The
+experiment protocol and targets mirror the web table, not measured results.
+Web control widgets are present but disabled for hardware; Run/Pause/Stop
+affect the synthetic demo only. E-STOP is disabled, not a safety interlock.
+
+Each known-class tile has a deterministic instanced real 3D mesh. High detail
+uses denser grass and faceted stones, and tile/lifted surfaces have raised
+edges. The realistic shader adds class-specific procedural grain, roughness
+and tile grout to the continuous height field. The material appearance is
+synthetic: sensors determine height and classification, not individual grass
+or stone locations. Detail is reduced or culled with distance.
+
+## Remaining milestones
+
+- Verify pixel/layout parity and GPU performance on a real Windows/Linux display;
+  bundle licensed fonts and add full chart axes and plot parity.
+- Load real rover chassis GLB/glTF (runtime loader now present), animate wheels,
+  and support OBJ/STL. PLY import currently reconstructs vertices as a grid,
+  not arbitrary imported triangle topology.
+- Move complete chunk mesh buffer generation to C++ and benchmark with
+  hardware telemetry replay; currently only corner calculation runs natively.
+- Port NPZ recording and command service after watchdog, timeout, emergency-stop,
+  and hardware-in-loop validation. The web dashboard remains the control interface.
+- Add firmware-level delta recovery and uncertainty fields.

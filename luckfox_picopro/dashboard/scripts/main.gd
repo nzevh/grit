@@ -57,123 +57,29 @@ func button(parent: Node, value: String, callback: Callable) -> Button:
 	parent.add_child(b)
 	return b
 
+var ui = preload("res://scripts/dashboard_ui.gd").new()
+var demo_paused := false
+
 func make_ui() -> void:
-	var theme_resource := Theme.new()
-	theme_resource.default_font_size = 15
-	var panel_style := StyleBoxFlat.new()
-	panel_style.bg_color = Color("#15202b")
-	panel_style.set_corner_radius_all(8)
-	panel_style.content_margin_left = 12
-	panel_style.content_margin_right = 12
-	panel_style.content_margin_top = 10
-	panel_style.content_margin_bottom = 10
-	theme_resource.set_stylebox("panel", "PanelContainer", panel_style)
-	theme = theme_resource
-	var background := ColorRect.new()
-	background.color = Color("#0c141d")
-	background.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	add_child(background)
-	var margin := MarginContainer.new()
-	margin.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	for side in ["left","right","top","bottom"]:
-		margin.add_theme_constant_override("margin_"+side,12)
-	add_child(margin)
-	var layout := VBoxContainer.new()
-	layout.add_theme_constant_override("separation",10)
-	margin.add_child(layout)
-	var top := HBoxContainer.new()
-	layout.add_child(top)
-	label(top,"NEUMA  /  MISSION CONTROL",23)
-	status = label(top,"Offline",15)
-	status.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	url = LineEdit.new()
-	url.text = "ws://127.0.0.1:8765"
-	url.custom_minimum_size.x = 230
-	top.add_child(url)
-	button(top,"Bridge",connect_live)
-	button(top,"UDP",connect_udp)
-	button(top,"Disconnect",func():
-		bridge.disconnect_bridge()
-		udp.stop()
-		demo = false)
-	var body := HBoxContainer.new()
-	body.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	body.add_theme_constant_override("separation",10)
-	layout.add_child(body)
-	var left_panel := PanelContainer.new()
-	left_panel.custom_minimum_size.x = 230
-	body.add_child(left_panel)
-	var left := VBoxContainer.new()
-	left_panel.add_child(left)
-	label(left,"TERRAIN MAP",18)
-	stats = label(left,"0 / 160,000")
-	legend = label(left,"",15)
-	label(left,"RENDER MODE",17)
-	var modes := OptionButton.new()
-	for name_text in ["Realistic","Classification","Elevation","Roughness","Uncertainty"]:
-		modes.add_item(name_text)
-	modes.item_selected.connect(func(i: int): terrain.set_view(i))
-	left.add_child(modes)
-	var details := CheckButton.new()
-	details.text = "3D surface details"
-	details.button_pressed = true
-	details.toggled.connect(func(on: bool): terrain.set_details(on))
-	left.add_child(details)
-	button(left,"Demo terrain",load_demo)
-	button(left,"Clear map",func():
-		demo = false
-		terrain.reset())
-	button(left,"Export CSV",func(): export_dialog(false))
-	button(left,"Export measured points (PLY)",func(): export_dialog(true))
-	label(left,"Cell inspection",17)
-	inspect = label(left,"Left-click a cell")
-	inspect.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	view = SubViewportContainer.new()
-	view.stretch = true
-	view.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	view.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	view.custom_minimum_size.x = 400
-	body.add_child(view)
-	var viewport := SubViewport.new()
-	viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
-	viewport.handle_input_locally = false
-	view.add_child(viewport)
-	view.gui_input.connect(on_view_input)
-	world = Node3D.new()
-	viewport.add_child(world)
-	make_world()
-	var right_panel := PanelContainer.new()
-	right_panel.custom_minimum_size.x = 250
-	body.add_child(right_panel)
-	var right := VBoxContainer.new()
-	right_panel.add_child(right)
-	label(right,"LIVE TELEMETRY",18)
-	diagnostics = label(right,"No live packets")
-	diagnostics.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	label(right,"CAMERA",17)
-	button(right,"Orbit / reset",func():
-		following=false
-		focus=Vector3.ZERO
-		pitch=0.75
-		radius=4.5
-		update_camera())
-	button(right,"Top view",func():
-		following=false
-		pitch=1.55
-		radius=7.0
-		update_camera())
-	button(right,"Follow rover",func(): following=true)
-	label(right,"Right-drag: orbit\nWheel: zoom\nLeft-click: inspect",14)
-	var note := label(layout,"SIMULATION DETAILS ARE ILLUSTRATIVE  •  LIVE CONNECTION IS MONITORING ONLY  •  5 cm grid / 20 × 20 m",13)
-	note.modulate = Color("#a5b8c7")
+	ui.build(self)
+
+func _unhandled_key_input(event: InputEvent) -> void:
+	if event is InputEventKey and event.pressed and not event.echo:
+		match event.keycode:
+			KEY_1, KEY_2, KEY_3, KEY_4: ui.switch(event.keycode-KEY_1)
+			KEY_L: ui.toggle_panel(0)
+			KEY_R: ui.toggle_panel(1)
+			KEY_B: ui.toggle_panel(2)
+			KEY_SPACE:
+				if demo: demo_paused = not demo_paused
 
 func make_world() -> void:
 	var environment_node := WorldEnvironment.new()
 	var env := Environment.new()
 	env.background_mode = Environment.BG_COLOR
-	env.background_color = Color("#263746")
+	env.background_color = Color("#0a0a0a")
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
-	env.ambient_light_color = Color("#b9cde0")
+	env.ambient_light_color = Color("#e4e3dd")
 	env.ambient_light_energy = 0.65
 	environment_node.environment = env
 	world.add_child(environment_node)
@@ -264,7 +170,9 @@ func load_demo() -> void:
 		bridge.disconnect_bridge()
 	terrain.reset()
 	telemetry.clear()
+	ui.clear_history()
 	demo=true
+	demo_paused=false
 	elapsed=0
 	status.text="DEMO · synthetic data"
 	for gy in range(160,240):
@@ -285,6 +193,7 @@ func load_demo() -> void:
 	update_camera()
 
 func connect_udp() -> void:
+	ui.clear_history()
 	bridge.disconnect_bridge()
 	if udp.start() != OK:
 		return
@@ -295,15 +204,17 @@ func connect_udp() -> void:
 func connect_live() -> void:
 	# The legacy bridge may retain old motion commands. Do not enable a live
 	# client without an explicit confirmation and a physically secured rover.
+	var address := url.text.strip_edges()
 	var dialog := ConfirmationDialog.new()
 	dialog.title="Connect to existing bridge"
 	dialog.dialog_text="Monitoring only. The legacy bridge sends motor heartbeats. Secure the rover / disable motor power before connecting, and close other control clients."
 	dialog.confirmed.connect(func():
+		ui.clear_history()
 		udp.stop()
 		demo=false
 		terrain.reset()
 		telemetry.clear()
-		bridge.connect_bridge(url.text.strip_edges()))
+		bridge.connect_bridge(address))
 	dialog.close_requested.connect(dialog.queue_free)
 	dialog.canceled.connect(dialog.queue_free)
 	dialog.confirmed.connect(dialog.queue_free)
@@ -315,6 +226,7 @@ func on_message(data: Dictionary) -> void:
 	if kind not in ["esp32_pose","esp32_sys_diag","esp32_tof","neuma_dual_telemetry","rec_status","rec_saved"]:
 		return
 	telemetry.merge(data,true)
+	ui.capture(data)
 	if kind == "neuma_dual_telemetry":
 		var cells: Variant=data.get("cells",[])
 		if cells is Array:
@@ -331,7 +243,7 @@ func on_message(data: Dictionary) -> void:
 			rover.basis=convert*original*convert.inverse()
 
 func _process(dt: float) -> void:
-	if demo:
+	if demo and not demo_paused:
 		elapsed+=dt
 		rover.position=Vector3(0.6*cos(elapsed*0.35),0.02,0.6*sin(elapsed*0.35))
 		rover.rotation.y=-elapsed*0.35-PI/2
@@ -342,6 +254,7 @@ func _process(dt: float) -> void:
 	if inspector_timer < 0.2:
 		return
 	inspector_timer=0
+	ui.refresh()
 	stats.text="%s / 160,000\n%.2f m² mapped\n%d FPS · %d dirty chunks" % [str(terrain.grid.mapped),terrain.grid.mapped*0.0025,Engine.get_frames_per_second(),terrain.grid.dirty.size()]
 	var lines: Array[String]=[]
 	for i in range(6):
@@ -356,15 +269,44 @@ func export_dialog(ply: bool) -> void:
 	var dlg := FileDialog.new()
 	dlg.access=FileDialog.ACCESS_FILESYSTEM
 	dlg.file_mode=FileDialog.FILE_MODE_SAVE_FILE
-	dlg.current_file="neuma_measured.ply" if ply else "neuma_cells.csv"
+	dlg.current_file="neuma_surface.ply" if ply else "neuma_cells.csv"
 	dlg.add_filter("*.ply" if ply else "*.csv")
 	dlg.file_selected.connect(func(path: String):
-		var error := export_map(path,ply)
+		var error := export_surface(path) if ply else export_map(path,false)
 		status.text="Export saved" if error==OK else "Export failed: %s" % error_string(error)
 		dlg.queue_free())
 	dlg.canceled.connect(dlg.queue_free)
 	add_child(dlg)
 	dlg.popup_centered_ratio(0.7)
+
+func export_surface(path: String) -> Error:
+	# Shared corner vertices in Z-up metres, two triangles per observed cell.
+	# Decorative geometry is excluded from this scientific export.
+	var g: NeumaGrid = terrain.grid
+	if g.mapped == 0: return ERR_INVALID_DATA
+	var vertices := {}
+	var faces := PackedInt32Array()
+	for i in range(Grid.COUNT):
+		if not g.valid[i]: continue
+		var x := i%Grid.DIM
+		var y := i/Grid.DIM
+		var ids := PackedInt32Array()
+		for point in [Vector2i(x,y),Vector2i(x+1,y),Vector2i(x+1,y+1),Vector2i(x,y+1)]:
+			if not vertices.has(point): vertices[point] = vertices.size()
+			ids.append(vertices[point])
+		faces.append_array(PackedInt32Array([ids[0],ids[1],ids[2],ids[0],ids[2],ids[3]]))
+	var f := FileAccess.open(path,FileAccess.WRITE)
+	if f == null: return FileAccess.get_open_error()
+	f.store_string("ply\nformat binary_little_endian 1.0\ncomment NEUMA continuous 5cm measured height field; metres; Z-up\nelement vertex %d\nproperty float x\nproperty float y\nproperty float z\nelement face %d\nproperty list uchar int vertex_indices\nend_header\n"%[vertices.size(),faces.size()/3])
+	for point in vertices:
+		f.store_float((point.x-Grid.ORIGIN)*Grid.CELL)
+		f.store_float((point.y-Grid.ORIGIN)*Grid.CELL)
+		f.store_float(g.corner_height(point.x,point.y))
+	for i in range(0,faces.size(),3):
+		f.store_8(3)
+		for j in range(3): f.store_32(faces[i+j])
+	f.close()
+	return OK
 
 func export_map(path: String,ply: bool) -> Error:
 	var f:=FileAccess.open(path,FileAccess.WRITE)
@@ -388,4 +330,101 @@ func export_map(path: String,ply: bool) -> Error:
 		else:
 			f.store_line("%d,%d,%.5f,%.5f,%.5f,%d,%s,%s,%s,%d" % [gx,gy,x,y,g.heights[i],g.classes[i],g.roughness[i],g.variance[i],g.confidence[i],g.flags[i]])
 	f.close()
+	return OK
+
+func import_rover_dialog() -> void:
+	var dlg := FileDialog.new()
+	dlg.access = FileDialog.ACCESS_FILESYSTEM
+	dlg.file_mode = FileDialog.FILE_MODE_OPEN_FILE
+	dlg.filters = PackedStringArray(["*.glb,*.gltf ; glTF rover models"])
+	add_child(dlg)
+	dlg.file_selected.connect(func(path: String):
+		var doc := GLTFDocument.new()
+		var state := GLTFState.new()
+		if doc.append_from_file(path,state) == OK:
+			var model := doc.generate_scene(state)
+			if model is Node3D:
+				for child in rover.get_children(): child.queue_free()
+				rover.add_child(model)
+				status.text = "Rover model loaded"
+		else: status.text = "Model import failed"
+		dlg.queue_free())
+	dlg.canceled.connect(dlg.queue_free)
+	dlg.popup_centered_ratio(0.7)
+
+func import_ply_dialog() -> void:
+	var dlg := FileDialog.new()
+	dlg.access = FileDialog.ACCESS_FILESYSTEM
+	dlg.file_mode = FileDialog.FILE_MODE_OPEN_FILE
+	dlg.filters = PackedStringArray(["*.ply ; PLY points / surface"])
+	add_child(dlg)
+	dlg.file_selected.connect(func(path: String):
+		var result := import_ply(path)
+		status.text = "PLY imported" if result == OK else "PLY unsupported / invalid"
+		dlg.queue_free())
+	dlg.canceled.connect(dlg.queue_free)
+	dlg.popup_centered_ratio(0.7)
+
+func import_ply(path: String) -> Error:
+	# Import ASCII or little-endian vertex clouds in NEUMA Z-up metres; reject unsupported formats before mutation.
+	var f := FileAccess.open(path,FileAccess.READ)
+	if f == null: return FileAccess.get_open_error()
+	if f.get_line().strip_edges() != "ply": return ERR_FILE_UNRECOGNIZED
+	var count := -1
+	var format := ""
+	var vertex_section := false
+	var properties: Array[String] = []
+	var types: Array[String] = []
+	var ended := false
+	for n in range(1000):
+		if f.eof_reached(): break
+		var line := f.get_line().strip_edges().split(" ",false)
+		if line.is_empty(): continue
+		if line[0] == "format" and line.size()>1: format = line[1]
+		if line[0] == "element":
+			vertex_section = line.size()>2 and line[1]=="vertex"
+			if vertex_section: count = int(line[2])
+		if line[0] == "property" and vertex_section:
+			if line.size()!=3: return ERR_INVALID_DATA
+			properties.append(line[2])
+			types.append(line[1])
+		if line[0] == "end_header": ended=true; break
+	if format not in ["ascii","binary_little_endian"] or not ended or count<0 or count>1000000: return ERR_INVALID_DATA
+	var ix := properties.find("x")
+	var iy := properties.find("y")
+	var iz := properties.find("z")
+	if mini(ix,mini(iy,iz))<0: return ERR_INVALID_DATA
+	var imported := Grid.new()
+	for n in range(count):
+		if f.eof_reached(): return ERR_INVALID_DATA
+		var fields: Array = []
+		if format == "ascii":
+			var raw := f.get_line().strip_edges().split(" ",false)
+			if raw.size()<properties.size(): return ERR_INVALID_DATA
+			for field in raw:
+				if not field.is_valid_float(): return ERR_INVALID_DATA
+				fields.append(float(field))
+		else:
+			for type in types:
+				match type:
+					"float","float32": fields.append(f.get_float())
+					"double","float64": fields.append(f.get_double())
+					"uchar","uint8","char","int8": fields.append(f.get_8())
+					"ushort","uint16","short","int16": fields.append(f.get_16())
+					"uint","uint32","int","int32": fields.append(f.get_32())
+					_: return ERR_INVALID_DATA
+			if f.get_position()>f.get_length() or f.get_error()!=OK: return ERR_INVALID_DATA
+		var x := float(fields[ix])
+		var y := float(fields[iy])
+		var z := float(fields[iz])
+		if not is_finite(x) or not is_finite(y) or not is_finite(z): return ERR_INVALID_DATA
+		imported.apply_delta([floori(x/Grid.CELL+Grid.ORIGIN+0.00001),floori(y/Grid.CELL+Grid.ORIGIN+0.00001),z,255,0.0])
+	if imported.mapped==0: return ERR_INVALID_DATA
+	demo=false
+	bridge.disconnect_bridge()
+	udp.stop()
+	telemetry.clear()
+	ui.clear_history()
+	terrain.reset()
+	terrain.grid=imported
 	return OK
