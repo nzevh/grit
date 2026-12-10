@@ -63,7 +63,7 @@ public:
     float left() const noexcept { return left_; }
     float right() const noexcept { return right_; }
 private:
-    bool physical_latched_{false}, armed_{false};
+    bool physical_latched_{true}, armed_{false};
     bool button_pressed_{false}, reset_ready_{false}, reset_press_{false};
     uint64_t edge_us_{0}, press_start_us_{0};
     uint8_t state_{0};

@@ -17,7 +17,8 @@ enum class MsgType : uint8_t {
     CLASS    = 0x04,
     STATUS   = 0x05,
     SYS_DIAG = 0x06,
-    IMU_RAW  = 0x07
+    IMU_RAW  = 0x07,
+    CMD_CHALLENGE = 0x08 // UDP only
 };
 
 #pragma pack(push, 1)

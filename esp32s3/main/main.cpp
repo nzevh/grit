@@ -85,7 +85,7 @@ static std::atomic<bool> g_stop_requested{false};
 static std::atomic<bool> g_calibration_ready{false};
 static std::atomic<uint64_t> g_latest_imu_sample_us{0};
 static std::atomic<float> g_target_left{0}, g_target_right{0};
-static std::atomic<bool>     g_hw_estop_latched{false};
+static std::atomic<bool>     g_hw_estop_latched{true};
 static std::atomic<bool>     g_low_batt_latched{false};
 static std::atomic<uint64_t> g_battery_last_valid_us{0};
 static std::atomic<uint8_t>  g_surface_id{0};
@@ -716,6 +716,7 @@ static void comms_and_telemetry_task(void* arg) {
             s_comms_diag.free_sram_bytes    = static_cast<uint32_t>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
             s_comms_diag.free_psram_bytes   = static_cast<uint32_t>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 
+            g_udp.sendCommandChallenge(s_comms_diag.timestamp_us, s_comms_diag.run_state, g_hw_estop_latched.load());
             g_udp.sendTelemetryFrame(MsgType::SYS_DIAG, surf_id, &s_comms_diag, sizeof(s_comms_diag));
             if (live_mode) {
                 g_link.sendPacket(MsgType::SYS_DIAG, &s_comms_diag, sizeof(s_comms_diag));

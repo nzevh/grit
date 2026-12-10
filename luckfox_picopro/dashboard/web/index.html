@@ -97,7 +97,8 @@
       <div class="mission-stat"><span>Telemetry age</span><strong id="missionAge">—</strong></div>
       <div class="mission-stat"><span>UDP gaps / reorder</span><strong id="missionUdp">—</strong></div>
       <div class="mission-stat"><span>Map coverage</span><strong id="missionCoverage">0 m²</strong></div>
-      <button class="btn-ghost mission-action" id="missionDiagnostics">Diagnostics</button>
+      <button class="btn-ghost mission-action" id="missionOverview">Mission overview</button>
+      <button class="btn-ghost" id="missionDiagnostics">Diagnostics</button>
     </section>
 
     <!-- ============ MAIN ============ -->
@@ -368,6 +369,7 @@
         <label for="inpWsUrl">Bridge URL</label>
         <input type="url" id="inpWsUrl" value="ws://localhost:8765" />
       </div>
+      <div class="form-field"><label for="inpWsToken">Bridge token (if configured)</label><input type="password" id="inpWsToken" autocomplete="off" /></div>
       <p class="modal-desc">Device IPs are configured on the bridge host using <code>NEUMA_ESP32_IP</code> and <code>NEUMA_LUCKFOX_IP</code>. Connect only to a trusted bridge. A connection never arms the rover.</p>
       <div class="modal-footer">
         <button class="btn-ghost btn-light" id="disconnectBridgeBtn">Disconnect</button>
@@ -376,6 +378,14 @@
     </div>
   </div>
 
+  <div class="modal-backdrop" id="overviewModal" role="dialog" aria-modal="true" aria-labelledby="overviewTitle">
+    <div class="modal-card overview-card">
+      <div class="modal-header"><h3 id="overviewTitle">Long-distance mission overview</h3><button class="icon-btn" id="closeOverview" aria-label="Close overview">&times;</button></div>
+      <p class="modal-desc" id="overviewStats">Awaiting Luckfox map telemetry</p>
+      <canvas id="overviewCanvas" width="640" height="360" aria-label="Observed map tiles and rover location"></canvas>
+      <p class="modal-desc">This overview shows received 1.6 m tiles, not every stored cell. The 3D live view remains a bounded 10 m window. Load the complete mission PLY from Luckfox to inspect all recorded points.</p>
+    </div>
+  </div>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <script type="module" src="./script.js" onerror="document.getElementById('bootError').hidden=false"></script>

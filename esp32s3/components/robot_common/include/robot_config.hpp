@@ -125,6 +125,13 @@ inline constexpr float    kMaxWheelSpeedMps     = 0.80f;
 inline constexpr uint64_t kCmdWatchdogTimeoutUs = 300000ULL;
 // Maximum age of the newest valid IMU sample before motion is inhibited.
 inline constexpr uint64_t kImuFreshnessTimeoutUs = 100000ULL;
+// Experimental covariance values require measured calibration before enabling.
+inline constexpr bool kEnableExperimentalEkf = false;
+// Existing PI coefficients are adjustable at rebuild, not auto-tuned on unassembled hardware.
+inline constexpr float kMotorKp = 1.8f;
+inline constexpr float kMotorKi = 4.5f;
+inline constexpr float kEncoderVelocityAlpha = 0.18f;
+static_assert(kMotorKp >= 0 && kMotorKi >= 0 && kEncoderVelocityAlpha > 0 && kEncoderVelocityAlpha <= 1);
 inline constexpr float    kCurrentEmaAlpha      = 0.15f;
 
 // Wi-Fi Credentials & UDP Telemetry Target

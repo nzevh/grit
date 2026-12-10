@@ -50,7 +50,9 @@ bool NpuEngine::init(const std::string& model_path) {
         !std::isfinite(in_attr_.scale) || std::fabs(in_attr_.scale - robot::ml::kInputScale) > 1e-6f ||
         in_attr_.zp != robot::ml::kInputZeroPoint ||
         (in_attr_.fmt != RKNN_TENSOR_NHWC && in_attr_.fmt != RKNN_TENSOR_NCHW)) {
-        std::cerr << "[NPU] Firmware/model quantization or layout mismatch; refusing inference. Match scale and zero point.\n";
+        std::cerr << "[NPU] Firmware/model quantization or layout mismatch; refusing inference. Native scale="
+                  << in_attr_.scale << ", zero point=" << in_attr_.zp
+                  << ". Match the firmware header before deployment.\n";
         return false;
     }
     if (in_attr_.fmt == RKNN_TENSOR_NCHW && in_attr_.size_with_stride != kNumChannels * kWinLen) return false;

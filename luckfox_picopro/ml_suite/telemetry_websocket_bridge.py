@@ -10,6 +10,8 @@ Project NEUMA — Dual-Board WebSocket Bridge & Steering-Aware Mode 1 .NPZ Recor
 import asyncio
 import datetime
 import json
+import hashlib
+import hmac
 import math
 import re
 import os
@@ -29,16 +31,18 @@ ESP32_PORT   = 9999
 LUCKFOX_PORT = 9998
 WS_HOST      = os.environ.get("NEUMA_WS_HOST", "127.0.0.1")
 WS_PORT      = 8765
+WS_TOKEN = os.environ.get("NEUMA_WS_TOKEN", "")
+WS_ORIGINS = os.environ.get("NEUMA_WS_ORIGINS", "http://localhost:8080,http://127.0.0.1:8080").split(",")
+KEY_HEX = os.environ.get("NEUMA_COMMAND_KEY_HEX", "")
+COMMAND_KEY = bytes.fromhex(KEY_HEX) if re.fullmatch(r"[0-9a-fA-F]{64}", KEY_HEX) else b""
 TRACK_B_M    = 0.145
 DATASET_ROOT = Path(__file__).resolve().parent / "dataset_npz"
-
-# Set True if esp32s3/main/wifi_udp_telemetry.hpp has 13-byte LaptopCmdPacket (+mode_cmd, +clear_estop)
-USE_EXTENDED_13B_CMD = True
 
 # Wire message IDs (synchronized with protocol_defs.hpp & luckfox_link.hpp)
 MSG_POSE     = 0x02  # 40 B
 MSG_TOF      = 0x03  # 203 B
 MSG_SYS_DIAG = 0x06  # 196 B (2WD/4WD ZK-BM1 + 4x R002 INA226)
+MSG_CMD_CHALLENGE = 0x08
 MSG_IMU_RAW  = 0x07  # 412 B (32 x int16 triaxial accel + gyro @ 2 kHz)
 
 ACCEL_SCALE_G     = 16.0 / 32768.0
@@ -228,6 +232,44 @@ REPORTED_RUN_STATE = 0
 DIAG_TIMEOUT_SECONDS = 0.5
 COMMAND_LEASE_SECONDS = 0.25
 esp_sock = lf_sock = None
+BOOT_NONCE = None
+CHALLENGE_TS = 0
+CHALLENGE_RX_TIME = 0.0
+PHYSICAL_LATCHED = True
+COMMAND_SEQ = 0
+ARM_SENT_TS = 0
+
+def authenticated_send(st, surf, vl, vr, mode, action):
+    global COMMAND_SEQ, ARM_SENT_TS
+    if not COMMAND_KEY or BOOT_NONCE is None or time.monotonic() - CHALLENGE_RX_TIME > 0.25:
+        return False
+    COMMAND_SEQ = max(COMMAND_SEQ + 1, CHALLENGE_TS * 1024)
+    body = struct.pack("<4s16sQQBBBffBB", b"NMC2", BOOT_NONCE, CHALLENGE_TS, COMMAND_SEQ,
+                       0xA5, st, surf, vl, vr, mode, action)
+    esp_sock.sendto(body + hmac.digest(COMMAND_KEY, body, "sha256"), (ESP32_IP, ESP32_PORT))
+    if action == 0xA1:
+        ARM_SENT_TS = CHALLENGE_TS
+    return True
+
+def receive_challenge(payload, now):
+    global BOOT_NONCE, CHALLENGE_TS, CHALLENGE_RX_TIME, PHYSICAL_LATCHED, LAST_DIAG_TS, LAST_DIAG
+    if len(payload) != 62 or not COMMAND_KEY or payload[:4] != b"NCH2":
+        return False
+    if not hmac.compare_digest(payload[30:], hmac.digest(COMMAND_KEY, payload[:30], "sha256")):
+        return False
+    nonce, timestamp, state, physical = struct.unpack("<16sQBB", payload[4:30])
+    if state not in (0, 1, 2) or physical not in (0, 1):
+        return False
+    if nonce != BOOT_NONCE:
+        BOOT_NONCE, CHALLENGE_TS, LAST_DIAG_TS, LAST_DIAG = nonce, 0, None, 0.0
+        disarm_commands()
+    if timestamp <= CHALLENGE_TS:
+        return False
+    CHALLENGE_TS, CHALLENGE_RX_TIME, PHYSICAL_LATCHED = timestamp, now, bool(physical)
+    if PHYSICAL_LATCHED:
+        disarm_commands()
+    return update_reported_state(timestamp, state, now)
+
 
 def disarm_commands():
     global ARM_REQUESTED, ARM_CONFIRMED, ARM_SENT
@@ -237,7 +279,7 @@ def disarm_commands():
 
     if was_active and esp_sock is not None:
         try:
-            esp_sock.sendto(struct.pack("<BBBffBB", 0xA5, 0, CMD_STATE["surface_id"], 0., 0., 255, 0), (ESP32_IP, ESP32_PORT))
+            authenticated_send(0, CMD_STATE["surface_id"], 0., 0., 255, 0)
         except OSError:
             pass
 
@@ -253,7 +295,7 @@ def update_reported_state(timestamp_us, run_state, now):
             LAST_DIAG = 0.0
         return False
     LAST_DIAG_TS, LAST_DIAG, REPORTED_RUN_STATE = timestamp_us, now, run_state
-    if ARM_REQUESTED and ARM_SENT and not ARM_CONFIRMED and run_state == 2:
+    if ARM_REQUESTED and ARM_SENT and not ARM_CONFIRMED and run_state == 2 and timestamp_us > ARM_SENT_TS and not PHYSICAL_LATCHED:
         ARM_CONFIRMED = True
     elif ARM_CONFIRMED and run_state == 0:
         disarm_commands()
@@ -266,7 +308,7 @@ def telemetry_fresh(now):
 
 def handle_owner_command(command, now):
     global ARM_REQUESTED, ARM_CONFIRMED, ARM_REQUEST_TIME, ARM_SENT
-    if command["logging_state"] == 0 or not telemetry_fresh(now):
+    if command["logging_state"] == 0 or not telemetry_fresh(now) or PHYSICAL_LATCHED:
         disarm_commands()
     elif command["clear_estop"] == 0xA1:
         ARM_REQUESTED, ARM_CONFIRMED, ARM_REQUEST_TIME, ARM_SENT = True, False, now, False
@@ -383,15 +425,12 @@ async def esp32_cmd_heartbeat_loop():
         clear_flag = CMD_STATE["clear_estop"]
         CMD_STATE["clear_estop"] = 0
 
-        if USE_EXTENDED_13B_CMD:
-            pkt = struct.pack("<BBBffBB", 0xA5, st, CMD_STATE["surface_id"], vl, vr, CMD_STATE["mode_cmd"], clear_flag)
-        else:
-            pkt = struct.pack("<BBBff", 0xA5, st, CMD_STATE["surface_id"], vl, vr)
-
         try:
-            esp_sock.sendto(pkt, (ESP32_IP, ESP32_PORT))
-            if clear_flag == 0xA1 and USE_EXTENDED_13B_CMD:
+            sent = authenticated_send(st, CMD_STATE["surface_id"], vl, vr, CMD_STATE["mode_cmd"], clear_flag)
+            if sent and clear_flag == 0xA1:
                 ARM_SENT = True
+            if not sent:
+                disarm_commands()
         except OSError:
             disarm_commands()
 
@@ -428,7 +467,12 @@ async def udp_rx_loop():
             msg_type = data[1]
             payload  = data[5:-2]
 
-            if msg_type == MSG_IMU_RAW and len(payload) == 412:
+            if msg_type == MSG_CMD_CHALLENGE:
+                if receive_challenge(payload, time.monotonic()):
+                    await broadcast({"type": "motion_auth", "version": 2, "authenticated": True,
+                                     "run_state": REPORTED_RUN_STATE, "physical_latched": PHYSICAL_LATCHED,
+                                     "arm_confirmed": ARM_CONFIRMED})
+            elif msg_type == MSG_IMU_RAW and len(payload) == 412:
                 RECORDER.append_imu_batch(payload, CMD_STATE["v_left"], CMD_STATE["v_right"], REPORTED_RUN_STATE if telemetry_fresh(time.monotonic()) else 0)
             elif msg_type == MSG_POSE and len(payload) == 40:
                 ts, x, y, z, yaw, pitch, roll, spd, slip = STRUCT_POSE.unpack(payload)
@@ -440,12 +484,10 @@ async def udp_rx_loop():
                 await broadcast({"type": "esp32_tof", "dist_mm": list(vals[1:65]), "status": list(vals[65:129]), "us100_mm": vals[129], "us100_temp": vals[130]})
             elif msg_type == MSG_SYS_DIAG and len(payload) == 196:
                 v = STRUCT_SYS_DIAG.unpack(payload)
-                if LAST_DIAG_TS is not None and v[0] < LAST_DIAG_TS:
-                    last_seq = seq
-                if not all(math.isfinite(x) for x in v) or v[4] not in (2, 4) or not update_reported_state(v[0], v[2], time.monotonic()):
+                if not all(math.isfinite(x) for x in v) or v[4] not in (2, 4):
                     continue
                 await broadcast({
-                    "type": "esp32_sys_diag", "timestamp_us": v[0], "arm_confirmed": ARM_CONFIRMED,
+                    "type": "esp32_sys_diag", "timestamp_us": v[0], "arm_confirmed": ARM_CONFIRMED and telemetry_fresh(time.monotonic()),
                     "udp_missing_estimate": gap_count, "udp_reordered": reordered_count,
                     "mode2": v[1], "run_state": v[2], "surf_id": v[3], "num_wheels": v[4],
                     "batt_v": v[5], "ina_amps": list(v[6:10]), "cur_ema": v[10], "power_w": v[11],
@@ -485,6 +527,15 @@ async def udp_rx_loop():
 
 async def ws_handler(websocket):
     global COMMAND_OWNER, LAST_COMMAND, ARM_REQUESTED
+    try:
+        auth = json.loads(await asyncio.wait_for(websocket.recv(), timeout=5))
+        if not isinstance(auth, dict) or auth.get("type") != "authenticate" or not isinstance(auth.get("token"), str) or not hmac.compare_digest(auth["token"].encode("utf-8"), WS_TOKEN.encode("utf-8")):
+            await websocket.close(code=1008, reason="Authentication required")
+            return
+    except (ValueError, asyncio.TimeoutError, ConnectionClosed):
+        await websocket.close(code=1008, reason="Authentication required")
+        return
+    await websocket.send(json.dumps({"type": "bridge_auth", "authenticated": True}))
     queue = asyncio.Queue(maxsize=32)
     WS_OUTBOXES[websocket] = queue
     CLIENTS.add(websocket)
@@ -550,10 +601,14 @@ async def ws_handler(websocket):
 
 async def main():
     global esp_sock, lf_sock
+    if WS_HOST not in ("127.0.0.1", "::1", "localhost") and not WS_TOKEN:
+        raise RuntimeError("Non-loopback bridge requires NEUMA_WS_TOKEN and explicit NEUMA_WS_ORIGINS")
+    if not COMMAND_KEY:
+        print("[SECURITY] Missing NEUMA_COMMAND_KEY_HEX; monitoring only, motion disabled")
     esp_sock, lf_sock = open_udp(ESP32_PORT), open_udp(LUCKFOX_PORT)
     print(f"[NEUMA BRIDGE] WS ws://{WS_HOST}:{WS_PORT} | ESP32 UDP :{ESP32_PORT} | Luckfox UDP :{LUCKFOX_PORT}")
     print(f"[NEUMA BRIDGE] Saving Mode 1 .npz datasets under: {DATASET_ROOT}")
-    async with websockets.serve(ws_handler, WS_HOST, WS_PORT, max_size=8192, max_queue=16):
+    async with websockets.serve(ws_handler, WS_HOST, WS_PORT, max_size=8192, max_queue=16, origins=WS_ORIGINS):
         await asyncio.gather(esp32_cmd_heartbeat_loop(), udp_rx_loop())
 
 

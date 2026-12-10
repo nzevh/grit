@@ -191,7 +191,8 @@ static void run_self_test(NpuEngine& npu, TerrainMapper& mapper, const std::stri
             if (npu.infer(win, ev)) {
                 total_infer_ms += ev.infer_time_ms;
                 infer_count++;
-                mapper.ingestClassification(ev);
+                try { mapper.ingestClassification(ev); }
+                catch (const std::exception& e) { std::cerr << "[MAP] " << e.what() << '\n'; g_running.store(false); break; }
             }
 
             TofPayload tof{};
@@ -208,7 +209,7 @@ static void run_self_test(NpuEngine& npu, TerrainMapper& mapper, const std::stri
 
     std::cout << "[SELF-TEST] Mean NPU Inference Latency: "
               << (infer_count > 0 ? total_infer_ms / infer_count : 0.0f) << " ms/window\n";
-    mapper.exportPlyAndCsv(out_dir + "/neuma_map_raw", false);
+    mapper.exportPlyAndCsv(mapper.missionPath() + "/neuma_map_raw", false);
     mapper.applyReturnToStartCorrection(1.6f, 0.0f, 0.0f);
     mapper.exportPlyAndCsv(out_dir + "/neuma_map_corrected", true);
 }
@@ -223,6 +224,7 @@ int main(int argc, char** argv) {
     std::string laptop_ip   = "172.32.0.100";
     uint16_t    laptop_port = 9998;
     bool        self_test   = false;
+    MapperConfig mapper_cfg{};
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -230,6 +232,7 @@ int main(int argc, char** argv) {
         if (arg == "--model" && i + 1 < argc)     model_path = argv[++i];
         if (arg == "--out" && i + 1 < argc)       out_dir    = argv[++i];
         if (arg == "--laptop-ip" && i + 1 < argc) laptop_ip  = argv[++i];
+        if (arg == "--experimental-loop-closure") mapper_cfg.experimental_loop_closure = true;
         if (arg == "--self-test")                 self_test  = true;
     }
 
@@ -241,8 +244,8 @@ int main(int argc, char** argv) {
 #endif
     const bool saving_to_sdcard = (out_dir.find("/mnt/sdcard") != std::string::npos);
     std::cout << "[STORAGE] Output Dir: " << out_dir
-              << (saving_to_sdcard ? " (microSD Card - 5s snapshots enabled)\n"
-                                   : " (SPI NAND fallback - saving on exit only)\n");
+              << (saving_to_sdcard ? " (microSD Card - 5s tile flush enabled)\n"
+                                   : " (SPI NAND fallback - limited free space; use microSD for long missions)\n");
 
     NpuEngine npu;
     if (!npu.init(model_path)) {
@@ -250,9 +253,9 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    TerrainMapper mapper;
+    TerrainMapper mapper(mapper_cfg, out_dir);
     if (self_test) {
-        run_self_test(npu, mapper, out_dir);
+        run_self_test(npu, mapper, mapper.missionPath());
         return 0;
     }
 
@@ -290,7 +293,10 @@ int main(int argc, char** argv) {
         return t != Clock::time_point{} && Clock::now() - t <= std::chrono::milliseconds(500);
     };
 
-    uint16_t tx_seq = 0;
+    uint16_t tx_seq = 0, last_rx_seq = 0;
+    bool have_rx_seq = false;
+    uint64_t last_pose_ts = 0;
+    std::atomic<uint32_t> uart_missing_estimate{0}, uart_reordered{0};
     std::atomic<uint32_t> window_queue_drops{0}, udp_send_drops{0};
     std::atomic<uint32_t> crc_drops{0}, rx_windows{0}, rx_poses{0}, rx_tofs{0}, rx_diags{0};
 
@@ -313,7 +319,8 @@ int main(int argc, char** argv) {
             ClassificationEvent ev{};
             if (npu.infer(win, ev)) {
                 send_class_packet(uart_fd, tx_seq, ev);
-                mapper.ingestClassification(ev);
+                try { mapper.ingestClassification(ev); }
+                catch (const std::exception& e) { std::cerr << "[MAP] " << e.what() << '\n'; g_running.store(false); break; }
                 std::lock_guard<std::mutex> lk(state_mutex);
                 latest_ev = ev;
                 last_npu_result = Clock::now();
@@ -349,6 +356,7 @@ int main(int argc, char** argv) {
             if (udp_sock >= 0) {
                 std::ostringstream ss;
                 ss << "{\"type\":\"neuma_dual_telemetry\","
+                   << "\"mission_id\":\"" << std::filesystem::path(mapper.missionPath()).filename().string() << "\","
                    << "\"pose_fresh\":" << (pose_fresh ? "true" : "false") << ","
                    << "\"npu_fresh\":" << (npu_fresh ? "true" : "false") << ","
                    << "\"npu_class\":" << static_cast<int>(ev_copy.class_id) << ","
@@ -366,6 +374,7 @@ int main(int argc, char** argv) {
                    << "\"rx_diag\":" << rx_diags.load() << ","
                    << "\"crc_drops\":" << crc_drops.load() << ","
                    << "\"mapped_cells\":" << mapper.mappedCellCount() << ","
+                   << "\"map_tiles\":" << mapper.tileCount() << ","
                    << "\"wheel_cells\":" << mapper.wheelCrossedCount() << ","
                    << "\"z_drift\":" << safe_num(mapper.zDriftOffsetM()) << ","
                    << "\"x\":" << safe_num(pose_copy.x) << ","
@@ -414,6 +423,8 @@ int main(int argc, char** argv) {
                    << "\"sram_b\":" << diag_copy.free_sram_bytes << ","
                    << "\"psram_b\":" << diag_copy.free_psram_bytes << ","
                    << "\"dirty_drops\":" << mapper.dirtyDrops() << ","
+                   << "\"uart_missing_estimate\":" << uart_missing_estimate.load() << ","
+                   << "\"uart_reordered\":" << uart_reordered.load() << ","
                    << "\"window_queue_drops\":" << window_queue_drops.load() << ","
                    << "\"udp_send_drops\":" << udp_send_drops.load() << ","
                    << "\"cells\":[";
@@ -444,8 +455,16 @@ int main(int argc, char** argv) {
                           << " TOF=" << rx_tofs.load()
                           << " MAPPED=" << mapper.mappedCellCount()
                           << " CRC_DROPS=" << crc_drops.load() << "\n";
-                if (saving_to_sdcard && (rx_poses.load() > 0 || rx_tofs.load() > 0)) {
-                    mapper.exportPlyAndCsv(out_dir + "/neuma_map_raw", false);
+                if (rx_poses.load() > 0 || rx_tofs.load() > 0) {
+                    try {
+                        mapper.flushMission();
+                        if (std::filesystem::space(mapper.missionPath()).available < 32ULL * 1024 * 1024) {
+                            std::cerr << "[MAP] Storage nearly full; closing mission\n";
+                            g_running.store(false);
+                        }
+                    } catch (const std::exception& e) {
+                        std::cerr << "[MAP] " << e.what() << '\n'; g_running.store(false);
+                    }
                 }
             }
         }
@@ -480,6 +499,13 @@ int main(int argc, char** argv) {
                             uint16_t rx_crc = 0;
                             std::memcpy(&rx_crc, &decoded[dec_len - 2], 2);
                             if (rx_crc == CobsCodec::crc16Ccitt(decoded, dec_len - 2)) {
+                                uint16_t seq = 0;
+                                std::memcpy(&seq, decoded + 1, 2);
+                                if (have_rx_seq) {
+                                    const uint16_t d = static_cast<uint16_t>(seq - last_rx_seq);
+                                    if (d == 0 || d >= 0x8000) ++uart_reordered;
+                                    else { uart_missing_estimate += d - 1; last_rx_seq = seq; }
+                                } else { have_rx_seq = true; last_rx_seq = seq; }
                                 auto type = static_cast<MsgType>(decoded[0]);
                                 const uint8_t* pl = &decoded[3];
                                 const size_t pl_len = dec_len - 5;
@@ -497,7 +523,17 @@ int main(int argc, char** argv) {
                                 } else if (type == MsgType::POSE && pl_len == sizeof(PosePayload)) {
                                     PosePayload p{};
                                     std::memcpy(&p, pl, sizeof(p));
-                                    mapper.ingestPose(p);
+                                    // A new MCU clock means a new pose frame. Do not fuse it
+                                    // into an existing world map.
+                                    if (last_pose_ts > p.timestamp_us && last_pose_ts - p.timestamp_us > 1000000) {
+                                        std::cerr << "[MAP] ESP32 clock reset; closing mission without mixing coordinate frames\n";
+                                        g_running.store(false);
+                                        break;
+                                    }
+                                    if (p.timestamp_us <= last_pose_ts) { rx_len = 0; discard_rx = false; continue; }
+                                    last_pose_ts = p.timestamp_us;
+                                    try { mapper.ingestPose(p); }
+                                    catch (const std::exception& e) { std::cerr << "[MAP] " << e.what() << '\n'; g_running.store(false); break; }
                                     {
                                         std::lock_guard<std::mutex> lk(state_mutex);
                                         if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z) &&
@@ -510,7 +546,8 @@ int main(int argc, char** argv) {
                                 } else if (type == MsgType::TOF && pl_len == sizeof(TofPayload)) {
                                     TofPayload t{};
                                     std::memcpy(&t, pl, sizeof(t));
-                                    mapper.ingestTofAndUltrasonic(t);
+                                    try { mapper.ingestTofAndUltrasonic(t); }
+                                    catch (const std::exception& e) { std::cerr << "[MAP] " << e.what() << '\n'; g_running.store(false); break; }
                                     rx_tofs++;
                                 } else if (type == MsgType::SYS_DIAG && pl_len == sizeof(SysDiagPayload)) {
                                     std::lock_guard<std::mutex> lk(state_mutex);
@@ -547,7 +584,9 @@ int main(int argc, char** argv) {
     if (udp_sock >= 0) close(udp_sock);
 
     // An arbitrary shutdown is not evidence of a closed loop. Preserve raw map.
-    const bool exported = mapper.exportPlyAndCsv(out_dir + "/neuma_map_raw", false);
+    bool exported = false;
+    try { exported = mapper.exportPlyAndCsv(mapper.missionPath() + "/neuma_map_raw", false); }
+    catch (const std::exception& e) { std::cerr << "[EXPORT] " << e.what() << '\n'; }
     sync();
     return exported ? 0 : 1;
 }

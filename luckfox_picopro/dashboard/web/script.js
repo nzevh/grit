@@ -895,7 +895,9 @@ const state = {
   hardwareSession: false,
   lastDiagAt: -Infinity, lastPoseAt: -Infinity, lastTofAt: -Infinity, lastNpuAt: -Infinity,
   armConfirmed: false, reportedRunState: 0, inaMask: 0, armRequestedAt: -Infinity,
-  udpMissing: 0, udpReordered: 0, windowQueueDrops: 0, udpSendDrops: 0,
+  lastAuthAt: -Infinity, bridgeAuthenticated: false, physicalLatched: true,
+  udpMissing: 0, udpReordered: 0, windowQueueDrops: 0, udpSendDrops: 0, uartMissing: 0, uartReordered: 0,
+  missionMapped: 0, missionTiles: 0, missionId: null,
   mode2Live: true,
   runState: 0,          // 0 stopped, 1 running, 2 paused
   selectedSurfMenu: 0,  // 0..4 explicit, 5 auto
@@ -1225,7 +1227,7 @@ function stepHardwareTwin(dt) {
 let wsConn = null;
 
 function sendWsJson(obj) {
-  if (wsConn && wsConn.readyState === WebSocket.OPEN) {
+  if (state.bridgeAuthenticated && wsConn && wsConn.readyState === WebSocket.OPEN) {
     if (wsConn.bufferedAmount > 16384) { wsConn.close(4001, 'Command backlog'); return; }
     wsConn.send(JSON.stringify(obj));
   }
@@ -1251,17 +1253,42 @@ function pushCommandToBridge(clearEstop = 0) {
   });
 }
 setInterval(() => {
-  if (state.hardwareSession && state.wsConnected && !fresh(state.lastDiagAt)) {
+  if (state.hardwareSession && state.wsConnected && (!fresh(state.lastDiagAt) || !fresh(state.lastAuthAt))) {
     if (state.runState !== 0) setRunState(0);
     $('#connText').textContent = 'CONNECTED · ESP32 telemetry stale/unavailable';
   }
   pushCommandToBridge(0);
 }, 100);
 
+const overviewTiles = new Map();
+function drawMissionOverview() {
+  if (!$('#overviewModal').classList.contains('open')) return;
+  const canvas = $('#overviewCanvas'), ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#101714'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  const tiles = Array.from(overviewTiles.values());
+  let minX = state.x - 2, maxX = state.x + 2, minY = state.y - 2, maxY = state.y + 2;
+  for (const [x,y] of tiles) { minX=Math.min(minX,x); maxX=Math.max(maxX,x+1.6); minY=Math.min(minY,y); maxY=Math.max(maxY,y+1.6); }
+  const scale=Math.min((canvas.width-40)/(maxX-minX),(canvas.height-40)/(maxY-minY));
+  const xx=x=>20+(x-minX)*scale, yy=y=>canvas.height-20-(y-minY)*scale;
+  ctx.fillStyle='#4db380';
+  for (const [x,y] of tiles) ctx.fillRect(xx(x),yy(y+1.6),Math.max(1,1.6*scale-1),Math.max(1,1.6*scale-1));
+  ctx.fillStyle='#f8cf76'; ctx.beginPath(); ctx.arc(xx(state.x),yy(state.y),5,0,Math.PI*2);ctx.fill();
+  ctx.fillStyle='#d0d9d4';ctx.font='12px monospace';ctx.fillText('NORTH +Y ↑',12,16);
+  text('#overviewStats', state.missionMapped.toLocaleString()+' stored cells · '+state.missionTiles.toLocaleString()+' stored tiles · '+tiles.length.toLocaleString()+' observed tiles');
+}
 function ingestLuckfoxVoxelDeltas(cells) {
-  if (!Array.isArray(cells) || !cells.length || importedPlyMesh) return;
+  if (!Array.isArray(cells) || !cells.length) return;
   const touchedBatch = beginMapTouchBatch();
-  for (const [gx, gy, h, cls, rough, variance, confidence, flags] of cells) {
+  for (const item of cells) {
+    if (!Array.isArray(item) || item.length < 8) continue;
+    const [gx, gy, h, cls, rough, variance, confidence, flags] = item;
+    if (!Number.isInteger(gx) || !Number.isInteger(gy) || !Number.isFinite(h)) continue;
+    const tx=Math.floor(gx/32),ty=Math.floor(gy/32),key=tx+','+ty;
+    if (!overviewTiles.has(key)) {
+      if (overviewTiles.size>=8192) overviewTiles.delete(overviewTiles.keys().next().value);
+      overviewTiles.set(key,[(tx*32-200)*0.05,(ty*32-200)*0.05]);
+    }
+    if (importedPlyMesh) continue;
     const lx = gx - 100, ly = gy - 100;
     if (lx < 0 || lx >= GRID_DIM || ly < 0 || ly >= GRID_DIM) continue;
     const idx = ly * GRID_DIM + lx;
@@ -1291,11 +1318,24 @@ function ingestLuckfoxVoxelDeltas(cells) {
 function handleBridgeMessage(d) {
   if (!d || typeof d !== 'object') return;
   switch (d.type) {
+    case 'bridge_auth':
+      state.bridgeAuthenticated = d.authenticated === true;
+      state.wsConnected = state.bridgeAuthenticated;
+      if (state.bridgeAuthenticated) pushCommandToBridge(0);
+      break;
+    case 'motion_auth':
+      if (d.authenticated === true && d.version === 2) {
+        state.lastAuthAt = performance.now();
+        state.reportedRunState = d.run_state;
+        state.physicalLatched = d.physical_latched === true;
+        state.armConfirmed = d.arm_confirmed === true && !state.physicalLatched;
+        if (state.armConfirmed) state.armRequestedAt = -Infinity;
+        if (state.runState === 1 && !state.armConfirmed) setRunState(0);
+      }
+      break;
     case 'esp32_sys_diag': {
       state.lastDiagAt = performance.now();
-      state.reportedRunState = d.run_state;
-      state.armConfirmed = d.arm_confirmed === true;
-      if (state.armConfirmed) state.armRequestedAt = -Infinity;
+      // Unsigned diagnostics never authorize motion.
       state.udpMissing = Number.isFinite(d.udp_missing_estimate) ? d.udp_missing_estimate : 0;
       state.udpReordered = Number.isFinite(d.udp_reordered) ? d.udp_reordered : 0;
       state.inaMask = d.ina_mask || 0;
@@ -1339,6 +1379,14 @@ function handleBridgeMessage(d) {
       if (d.us100_mm !== undefined) state.us100Mm = d.us100_mm;
       break;
     case 'neuma_dual_telemetry':
+      if (typeof d.mission_id === 'string' && d.mission_id !== state.missionId) {
+        if (state.missionId !== null) {
+          clearVoxelMap();
+          overviewTiles.clear();
+          toast('New Luckfox mission — previous mission remains on disk');
+        }
+        state.missionId = d.mission_id;
+      }
       state.liveTelemetrySeen = true;
       if (d.npu_fresh === true) state.lastNpuAt = performance.now();
       else state.lastNpuAt = -Infinity;
@@ -1348,7 +1396,11 @@ function handleBridgeMessage(d) {
       state.lfCpu = d.lf_cpu; state.lfTemp = d.lf_temp; state.lfRamMb = d.lf_ram_mb;
       state.cobsRxFrames = d.rx_win + d.rx_pose + d.rx_tof;
       state.cobsDrops = d.crc_drops;
+      state.missionMapped = Number.isFinite(d.mapped_cells) ? d.mapped_cells : 0;
+      state.missionTiles = Number.isFinite(d.map_tiles) ? d.map_tiles : 0;
       state.windowQueueDrops = d.window_queue_drops || 0;
+      state.uartMissing = d.uart_missing_estimate || 0;
+      state.uartReordered = d.uart_reordered || 0;
       state.udpSendDrops = d.udp_send_drops || 0;
       state.zDriftOffset = d.z_drift;
       if (d.pose_fresh === true) Object.assign(state, { x: d.x, y: d.y, z: d.z, yaw: d.yaw, pitch: d.pitch, roll: d.roll });
@@ -1400,7 +1452,12 @@ $('#connectBridgeBtn').addEventListener('click', () => {
     conn.onopen = () => {
       if (wsConn !== conn) return;
       setRunState(0);
-      state.wsConnected = true;
+      state.wsConnected = false;
+      state.bridgeAuthenticated = false;
+      state.physicalLatched = true;
+      state.lastAuthAt = -Infinity;
+      conn.send(JSON.stringify({type: "authenticate", token: $('#inpWsToken').value}));
+      $('#inpWsToken').value = "";
       state.hardwareSession = true;
       state.lastDiagAt = state.lastPoseAt = state.lastTofAt = state.lastNpuAt = -Infinity;
       state.armConfirmed = false; resetInput();
@@ -1415,6 +1472,8 @@ $('#connectBridgeBtn').addEventListener('click', () => {
       if (wsConn !== conn) return;
       setRunState(0);
       state.wsConnected = false;
+      state.bridgeAuthenticated = false;
+      state.lastAuthAt = -Infinity;
       state.liveTelemetrySeen = false;
       state.isRecording = false;
       $('#connDot').classList.remove('live', 'rec');
@@ -1494,6 +1553,9 @@ $('#clearMapBtn').addEventListener('click', () => {
   clearVoxelMap();
 });
 $('#missionDiagnostics').addEventListener('click', () => switchWorkspace('view-npu'));
+$('#missionOverview').addEventListener('click', () => { $('#overviewModal').classList.add('open'); drawMissionOverview(); });
+$('#closeOverview').addEventListener('click', () => $('#overviewModal').classList.remove('open'));
+$('#overviewModal').addEventListener('click', e => { if(e.target===e.currentTarget) e.currentTarget.classList.remove('open'); });
 $('#surfaceViewBtn').addEventListener('click', () => setMapGeometryMode('surface'));
 $('#voxelViewBtn').addEventListener('click', () => setMapGeometryMode('voxels'));
 
@@ -1536,7 +1598,7 @@ $('#btnMode1').addEventListener('click', () => setOperatingMode(false));
 $('#btnMode2').addEventListener('click', () => setOperatingMode(true));
 
 function setRunState(rs) {
-  if (rs === 1 && state.hardwareSession && (!state.wsConnected || !fresh(state.lastDiagAt) || !state.armConfirmed)) {
+  if (rs === 1 && state.hardwareSession && (!state.wsConnected || !fresh(state.lastDiagAt) || !fresh(state.lastAuthAt) || !state.armConfirmed)) {
     toast('Run blocked — fresh telemetry and confirmed arm required'); return;
   }
   if (rs === 0) { state.armConfirmed = false; state.armRequestedAt = -Infinity; resetInput(); }
@@ -1562,7 +1624,7 @@ function requestSoftwareStop() {
 $('#btnEstop').addEventListener('click', requestSoftwareStop);
 $('#globalStopBtn').addEventListener('click', requestSoftwareStop);
 $('#btnClearEstop').addEventListener('click', () => {
-  if (!state.wsConnected || !fresh(state.lastDiagAt)) { toast('Connect to fresh ESP32 telemetry before requesting arm'); return; }
+  if (!state.wsConnected || !fresh(state.lastDiagAt) || !fresh(state.lastAuthAt) || state.physicalLatched) { toast('Authenticated link and physical reset required before requesting arm'); return; }
   resetInput();
   setRunState(2);
   state.armRequestedAt = performance.now();
@@ -1752,6 +1814,12 @@ if (typeof Worker !== 'undefined') {
         terrainSurfaceMesh.visible = false;
         scene.add(importedPlyMesh);
         controls.target.copy(geometry.boundingSphere.center);
+        state.followCam = false;
+        $('#followCamBtn').classList.remove('active');
+        const radius=Math.max(1,geometry.boundingSphere.radius);
+        camera.far=Math.max(140,radius*8); camera.updateProjectionMatrix();
+        camera.position.copy(controls.target).add(new THREE.Vector3(1,-1,1).normalize().multiplyScalar(radius*3));
+        controls.update();
         invalidateRender();
         const source = data.fileName || 'map.ply';
         toast(`Loaded ${source} (${data.vertexCount.toLocaleString()} vertices · ${data.faceCount.toLocaleString()} faces)`);
@@ -2478,19 +2546,20 @@ canvasEl.addEventListener('webglcontextrestored', () => {
 
 function updateHud() {
   const names = ['Stopped', 'Running', 'Paused'];
-  const live = state.hardwareSession && state.wsConnected && fresh(state.lastDiagAt);
+  const live = state.hardwareSession && state.wsConnected && fresh(state.lastDiagAt) && fresh(state.lastAuthAt);
   const pending = live && performance.now() - state.armRequestedAt < 700 && !state.armConfirmed;
   const label = !state.hardwareSession ? 'SIMULATION ONLY' : !live ? 'LINK LOST / UNAVAILABLE' :
-    pending ? 'ARM REQUEST PENDING' : state.armConfirmed ? 'ARM CONFIRMED' : 'DISARMED';
-  $('#missionSafety').dataset.tone = !state.hardwareSession ? 'demo' : !live ? 'danger' : pending ? 'pending' : state.armConfirmed ? 'armed' : 'safe';
+    state.physicalLatched ? 'PHYSICAL RESET REQUIRED' : pending ? 'ARM REQUEST PENDING' : state.armConfirmed ? 'ARM CONFIRMED · V2' : 'DISARMED · V2';
+  $('#missionSafety').dataset.tone = !state.hardwareSession ? 'demo' : !live || state.physicalLatched ? 'danger' : pending ? 'pending' : state.armConfirmed ? 'armed' : 'safe';
   text('#missionSafetyText', label);
   text('#missionRequested', names[state.runState] || 'Unknown');
   text('#missionReported', live ? names[state.reportedRunState] || 'Unknown' : 'Unavailable');
   text('#missionAge', live ? Math.round(Math.max(0, performance.now() - state.lastDiagAt)) + ' ms' : '—');
   text('#missionUdp', live ? state.udpMissing.toLocaleString() + ' / ' + state.udpReordered.toLocaleString() : '—');
-  text('#missionCoverage', (mappedVoxelCount * 0.0025).toFixed(2) + ' m² (view)');
+  text('#missionCoverage', ((state.hardwareSession ? state.missionMapped : mappedVoxelCount) * 0.0025).toFixed(2) + (state.hardwareSession ? ' m² (mission)' : ' m² (view)'));
+  drawMissionOverview();
   $('#btnStateRun').disabled = state.hardwareSession && (!live || !state.armConfirmed);
-  $('#btnClearEstop').disabled = !live || pending;
+  $('#btnClearEstop').disabled = !live || pending || state.physicalLatched;
   if (state.hardwareSession && !state.armConfirmed && state.armRequestedAt !== -Infinity && !pending) {
     state.armRequestedAt = -Infinity;
     toast('Arm not confirmed — check physical E-stop and telemetry');
@@ -2537,7 +2606,7 @@ function updateHud() {
   text('#l-npu-conf', `${Math.round(state.npuConf * 100)}%`);
   text('#l-npu-ms', `${state.npuInferMs.toFixed(2)} ms / win`);
   text('#l-rtt', `${state.uartRttUs.toLocaleString()} µs`);
-  text('#l-cobs', `${state.cobsRxFrames.toLocaleString()} / ${state.cobsDrops} CRC · ${state.windowQueueDrops} queue · ${state.udpSendDrops} UDP`);
+  text('#l-cobs', `${state.cobsRxFrames.toLocaleString()} / ${state.cobsDrops} CRC · ${state.uartMissing} gap · ${state.uartReordered} reorder · ${state.windowQueueDrops} queue · ${state.udpSendDrops} UDP`);
   text('#l-cpu', `${Number.isFinite(state.lfCpu) ? Math.round(state.lfCpu)+'%' : 'N/A'} · ${Number.isFinite(state.lfTemp) ? Math.round(state.lfTemp)+' °C' : 'N/A'}`);
   text('#l-ram', Number.isFinite(state.lfRamMb) ? `${state.lfRamMb.toFixed(1)} MB` : 'Unavailable');
 

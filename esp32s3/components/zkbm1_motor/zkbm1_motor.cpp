@@ -187,9 +187,9 @@ void ZkBm1Drive::updatePid(float dt_s, bool motors_enabled, DriveTelemetry& out_
 
     if (!std::isfinite(dt_s) || dt_s <= 0.0f) { latchFault(); return; }
     const float safe_dt = std::clamp(dt_s, 0.001f, 0.050f);
-    constexpr float kVelAlpha = 0.18f; // ~50 ms LPF at 200 Hz eliminates 0.031 m/s tick quantization
-    constexpr float kKp       = 1.8f;
-    constexpr float kKi       = 4.5f;
+    constexpr float kVelAlpha = cfg::kEncoderVelocityAlpha; // ~50 ms LPF at 200 Hz eliminates 0.031 m/s tick quantization
+    constexpr float kKp       = cfg::kMotorKp;
+    constexpr float kKi       = cfg::kMotorKi;
 
     // 1. Update filtered linear velocity for every active wheel
     for (size_t i = 0; i < cfg::kNumDriveWheels; ++i) {
