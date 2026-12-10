@@ -21,6 +21,7 @@
   </script>
 
   <link rel="stylesheet" href="./style.css" />
+  <link rel="stylesheet" href="./ui-theme.css" />
 </head>
 <body>
   <div class="boot-error" id="bootError" hidden>
@@ -58,22 +59,22 @@
 
       <div class="topbar-right">
         <div class="panel-toggles" id="mapPanelToggles">
-          <button class="icon-btn active" id="toggleLeftBtn" title="Left panel [L]" aria-label="Toggle left panel">
+          <button class="icon-btn active" id="toggleLeftBtn" aria-pressed="true" title="Left panel [L]" aria-label="Toggle left panel">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
           </button>
-          <button class="icon-btn active" id="toggleRightBtn" title="Right panel [R]" aria-label="Toggle right panel">
+          <button class="icon-btn active" id="toggleRightBtn" aria-pressed="true" title="Right panel [R]" aria-label="Toggle right panel">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/></svg>
           </button>
-          <button class="icon-btn active" id="toggleDockBtn" title="Control dock [B]" aria-label="Toggle control dock">
+          <button class="icon-btn active" id="toggleDockBtn" aria-pressed="true" title="Control dock [B]" aria-label="Toggle control dock">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="15" x2="21" y2="15"/></svg>
           </button>
         </div>
         <div class="topbar-map-actions" aria-label="Map files">
-        <button class="btn-ghost" id="clearMapBtn" title="Clear displayed map">Clear map</button>
-        <button class="btn-ghost" id="exportPlyBtn">Export PLY</button>
-        <label class="btn-ghost" for="modelInput" title="Load rover model (.glb, .obj, .stl)">Rover model</label>
+        <button class="btn-ghost" id="clearMapBtn" title="Clear displayed map"><svg class="action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v7m4-7v7"/></svg>Clear map</button>
+        <button class="btn-ghost" id="exportPlyBtn"><svg class="action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-4-4 4 4 4-4M4 16v4h16v-4"/></svg>Export PLY</button>
+        <button class="btn-ghost" id="openModelFileBtn" type="button" title="Load rover model (.glb, .obj, .stl)">Rover model</button>
         <input type="file" id="modelInput" accept=".glb,.gltf,.obj,.stl" hidden />
-        <label class="btn-solid" for="plyInput">Import PLY</label>
+        <button class="btn-solid" id="openPlyFileBtn" type="button">Import PLY</button>
         <input type="file" id="plyInput" accept=".ply" hidden />
         </div>
         <button class="global-stop" id="globalStopBtn" title="Request software stop — physical E-stop remains independent"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1"/></svg> STOP</button>
@@ -82,14 +83,14 @@
 
     <!-- ============ KPI STRIP ============ -->
     <section class="kpi-strip" aria-label="Live telemetry">
-      <div class="kpi-item"><span class="kpi-label">Drive &amp; Buses</span><span class="kpi-value" id="kpi-esp-cores">4W2D MG310</span></div>
-      <div class="kpi-item"><span class="kpi-label">IMU 2 kHz</span><span class="kpi-value" id="kpi-imu-fifo">2000 Hz &middot; 0 OVF</span></div>
-      <div class="kpi-item"><span class="kpi-label">NPU (6-ch)</span><span class="kpi-value" id="kpi-npu-lat">0.86 ms &middot; INT8</span></div>
-      <div class="kpi-item"><span class="kpi-label">UART1 COBS</span><span class="kpi-value" id="kpi-uart-bw">30.9 kB/s &middot; 2.1 ms</span></div>
-      <div class="kpi-item"><span class="kpi-label">INA226 Power</span><span class="kpi-value" id="kpi-power">0.36 A &middot; 4.21 W</span></div>
-      <div class="kpi-item"><span class="kpi-label">4S LiHV</span><span class="kpi-value" id="kpi-batt">15.40 V (55%)</span></div>
-      <div class="kpi-item"><span class="kpi-label">ToF + US-100</span><span class="kpi-value" id="kpi-range">ToF 64/64 &middot; 185 cm</span></div>
-      <div class="kpi-item"><span class="kpi-label">5 cm Voxels</span><span class="kpi-value" id="kpi-voxels">0 / 40,000</span></div>
+      <div class="kpi-item"><span class="kpi-label"><svg class="metric-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M7 5v14m10-14v14M3 12h18"/></svg>Drive &amp; Buses</span><span class="kpi-value" id="kpi-esp-cores">4W2D MG310</span></div>
+      <div class="kpi-item"><span class="kpi-label"><svg class="metric-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12h4l3-7 5 14 3-7h5"/></svg>IMU 2 kHz</span><span class="kpi-value" id="kpi-imu-fifo">2000 Hz &middot; 0 OVF</span></div>
+      <div class="kpi-item"><span class="kpi-label"><svg class="metric-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4"/></svg>NPU (6-ch)</span><span class="kpi-value" id="kpi-npu-lat">0.86 ms &middot; INT8</span></div>
+      <div class="kpi-item"><span class="kpi-label"><svg class="metric-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h18m-5-5 5 5-5 5M21 17H3m5-5-5 5 5 5"/></svg>UART1 COBS</span><span class="kpi-value" id="kpi-uart-bw">30.9 kB/s &middot; 2.1 ms</span></div>
+      <div class="kpi-item"><span class="kpi-label"><svg class="metric-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m13 2-9 12h7l-1 8 10-12h-7z"/></svg>INA226 Power</span><span class="kpi-value" id="kpi-power">0.36 A &middot; 4.21 W</span></div>
+      <div class="kpi-item"><span class="kpi-label"><svg class="metric-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="6" width="18" height="12" rx="2"/><path d="M22 10v4M6 12h5"/></svg>4S LiHV</span><span class="kpi-value" id="kpi-batt">15.40 V</span></div>
+      <div class="kpi-item"><span class="kpi-label"><svg class="metric-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><path d="M12 12 20 4"/></svg>ToF + US-100</span><span class="kpi-value" id="kpi-range">ToF 64/64 &middot; 185 cm</span></div>
+      <div class="kpi-item"><span class="kpi-label"><svg class="metric-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5zM3 12l9 5 9-5M3 16l9 5 9-5"/></svg>5 cm · view</span><span class="kpi-value" id="kpi-voxels">0 / 40,000</span></div>
     </section>
 
     <section class="mission-status" aria-label="Mission status">
@@ -164,8 +165,9 @@
             <div class="card">
               <div class="card-header"><h3>RV1106 NPU</h3><span class="badge">RKNPU2</span></div>
               <div class="pred-banner">
-                <span class="pred-label">LIVE PREDICTION</span>
-                <div class="pred-main"><strong id="l-npu-pred">0: TILE</strong><span id="l-npu-conf">94%</span></div>
+                <div class="prediction-copy"><span class="pred-label">SURFACE PREDICTION</span>
+                <div class="pred-main"><strong id="l-npu-pred">0: TILE</strong></div><span class="pred-caption">Model confidence</span></div>
+                <div class="confidence-ring" id="confidenceRing" data-available="false"><span id="l-npu-conf">—</span></div>
               </div>
               <div class="kv-list">
                 <div class="kv-item"><span>Latency</span><strong id="l-npu-ms">0.86 ms / win</strong></div>
@@ -326,7 +328,7 @@
 
       <!-- VIEW 3: NPU -->
       <section class="workspace ws-page" id="view-npu">
-        <header class="page-head"><span class="eyebrow">Inference</span><h2>NPU &amp; UART</h2></header>
+        <header class="page-head"><span class="eyebrow">Inference</span><h2>NPU &amp; UART</h2><p>Inspect inference windows, model outputs and serial transport diagnostics.</p></header>
         <div class="bento-grid bento-npu">
           <article class="card plot-card"><div class="card-header"><h3>Input tensor (1,6,1,256)</h3><span class="badge">Ch5 |&omega;z|</span></div><div class="canvas-wrap"><canvas class="plot-canvas" id="plotTensorHeatmap"></canvas></div></article>
           <article class="card plot-card"><div class="card-header"><h3>Softmax output</h3><span class="badge" id="npuLatencySub">0.86 ms</span></div><div class="canvas-wrap"><canvas class="plot-canvas" id="plotNpuProbs"></canvas></div></article>
@@ -345,7 +347,7 @@
 
       <!-- VIEW 4: EXPERIMENTS -->
       <section class="workspace ws-page" id="view-eval">
-        <header class="page-head"><span class="eyebrow">Validation</span><h2>Experiments</h2></header>
+        <header class="page-head"><span class="eyebrow">Validation</span><h2>Experiments</h2><p>Validation protocols, experimental results and mission exports.</p></header>
         <div class="bento-grid bento-eval">
           <article class="card plot-card"><div class="card-header"><h3>Exp 1: confusion matrix (Loc B)</h3><span class="badge">6-ch CNN</span></div><div class="canvas-wrap"><canvas class="plot-canvas" id="plotConfMatrix"></canvas></div></article>
           <article class="card plot-card"><div class="card-header"><h3>Exp 2: channel ablation</h3><span class="badge">Macro-F1</span></div><div class="canvas-wrap"><canvas class="plot-canvas" id="plotAblation"></canvas></div></article>
@@ -362,7 +364,7 @@
                   <tr><td>3. Speed robustness</td><td>Train 0.20 &amp; 0.35, test 0.50 m/s</td><td>&Delta;F1</td><td>Speed-conditioned</td><td><span class="pill-ok">NOT RUN</span></td></tr>
                   <tr><td>4. Quantization &amp; latency</td><td>FP32 ONNX vs INT8 .rknn</td><td>&Delta;F1 / cos / ms</td><td>Measure latency and cosine similarity</td><td><span class="pill-ok">NOT RUN</span></td></tr>
                   <tr><td>5. Odometry loop drift</td><td>4 m square, 5 CW + 5 CCW</td><td>Return-to-start error</td><td>Calibrated Dw &amp; b</td><td><span class="pill-ok">NOT RUN</span></td></tr>
-                  <tr><td>6. Slip detection</td><td>Tape vs loose gravel/sand</td><td>Slip-flag hit rate</td><td>3-cue + 4WD diff</td><td><span class="pill-ok">NOT RUN</span></td></tr>
+                  <tr><td>6. Slip detection</td><td>Tape vs loose gravel/sand</td><td>Slip-flag hit rate</td><td>3-cue + differential drive</td><td><span class="pill-ok">NOT RUN</span></td></tr>
                   <tr><td>7. Height accuracy</td><td>15% ramp, 3.5 cm step vs laser</td><td>Height RMSE (mm)</td><td>1D Kalman ToF</td><td><span class="pill-ok">NOT RUN</span></td></tr>
                   <tr><td>8. Whole-map quality</td><td>Multi-surface raw vs loop-closed</td><td>Height RMSE / cell acc</td><td>5&times;5 cm grid</td><td><span class="pill-ok">NOT RUN</span></td></tr>
                   <tr><td>9. Split arch &amp; glass</td><td>ESP32 + Luckfox vs single board</td><td>IMU OVF / glass flag</td><td>0 OVF &middot; sonar hit</td><td><span class="pill-ok">NOT RUN</span></td></tr>

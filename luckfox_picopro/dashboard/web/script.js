@@ -56,7 +56,7 @@ $('#legendRows').innerHTML =
 // ============================================================================
 const viewportEl = $('#viewportContainer');
 const canvasEl   = $('#webgl-canvas');
-const BG = 0x0a0a0a;
+const BG = 0x101310;
 let lastRenderTime = 0;
 let sceneNeedsRender = true;
 const invalidateRender = () => { sceneNeedsRender = true; };
@@ -1530,7 +1530,7 @@ function switchWorkspace(targetId) {
     b.setAttribute('aria-selected', String(on));
   });
   $$('.workspace').forEach((w) => w.classList.toggle('active', w.id === targetId));
-  $('#mapPanelToggles').style.visibility = targetId === 'view-map' ? 'visible' : 'hidden';
+  $('#mapPanelToggles').hidden = targetId !== 'view-map';
   if (targetId === 'view-map') requestAnimationFrame(() => {
     resizeViewport();
     invalidateRender();
@@ -1538,11 +1538,14 @@ function switchWorkspace(targetId) {
   });
 }
 $$('.nav-tab').forEach((btn) => btn.addEventListener('click', () => switchWorkspace(btn.dataset.ws)));
+$('#openModelFileBtn').addEventListener('click', () => $('#modelInput').click());
+$('#openPlyFileBtn').addEventListener('click', () => $('#plyInput').click());
 
 const mapLayoutEl = $('#mapLayout');
 function togglePanel(cls, btnSel) {
   const hidden = mapLayoutEl.classList.toggle(cls);
   $(btnSel).classList.toggle('active', !hidden);
+  $(btnSel).setAttribute('aria-pressed', String(!hidden));
   requestAnimationFrame(resizeViewport);
 }
 $('#toggleLeftBtn').addEventListener('click',  () => togglePanel('hide-left',  '#toggleLeftBtn'));
@@ -2131,7 +2134,7 @@ const CH = {
   grid: 'rgba(255,255,255,0.07)',
   text: 'rgba(255,255,255,0.78)',
   dim:  'rgba(255,255,255,0.14)',
-  a: '#4db380', b: '#7aa7d9', c: '#d9a35a', d: '#e5484d',
+  a: '#82e9ae', b: '#91b9e9', c: '#e4bf83', d: '#f17c80',
 };
 
 function prepCanvas(canvas) {
@@ -2746,7 +2749,6 @@ function updateHud() {
   }
   const is4wd = state.numWheels === 4;
   const power = state.currentEma * state.battVolts;
-  const battPct = Math.round(clamp(((state.battVolts - 13.0) / (17.4 - 13.0)) * 100, 0, 100));
   const driveTag = `${is4wd ? '4WD' : '4W2D'} MG310`;
 
   text('#kpi-esp-cores', driveTag);
@@ -2754,7 +2756,7 @@ function updateHud() {
   text('#kpi-npu-lat', `${state.npuInferMs.toFixed(2)} ms · INT8`);
   text('#kpi-uart-bw', `30.9 kB/s · ${(state.uartRttUs / 1000).toFixed(2)} ms`);
   text('#kpi-power', `${state.currentEma.toFixed(2)} A · ${power.toFixed(2)} W`);
-  text('#kpi-batt', `${state.battVolts.toFixed(2)} V (${battPct}%)`);
+  text('#kpi-batt', `${state.battVolts.toFixed(2)} V`);
   text('#kpi-range', `ToF 64/64 · ${(state.us100Mm / 10).toFixed(0)} cm`);
   text('#kpi-voxels', `${mappedVoxelCount.toLocaleString()} / 40,000`);
 
@@ -2826,6 +2828,16 @@ function updateHud() {
     }
     if (!fresh(state.lastPoseAt)) for (const id of ['#m-xyz','#m-rpy','#hudCoord','#m-zdrift']) text(id,'Unavailable');
     if (!fresh(state.lastNpuAt)) for (const id of ['#kpi-npu-lat','#l-npu-pred','#l-npu-conf','#l-npu-ms','#l-cobs','#l-cpu','#l-ram']) text(id,'Unavailable');
+  }
+  // Visual confidence is unavailable rather than retaining a stale arc.
+  const confidenceAvailable = (!state.hardwareSession || fresh(state.lastNpuAt)) &&
+    Number.isFinite(state.npuConf) && state.npuConf >= 0 && state.npuConf <= 1;
+  const ring = $('#confidenceRing');
+  ring.dataset.available = String(confidenceAvailable);
+  ring.style.setProperty('--confidence', confidenceAvailable ? `${state.npuConf * 100}%` : '0%');
+  if (!confidenceAvailable) text('#l-npu-conf', '—');
+  if (state.hardwareSession && !fresh(state.lastDiagAt)) {
+    for (let i=1;i<=3;i++) { text(`#cue${i}-val`, '—'); $(`#cue${i}-bar`).style.width = '0%'; }
   }
   if ($('#view-sensors').classList.contains('active')) drawSensorsView();
   if ($('#view-npu').classList.contains('active'))     drawNpuView();
