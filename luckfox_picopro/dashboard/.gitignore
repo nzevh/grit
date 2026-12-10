@@ -1,0 +1,13 @@
+.godot/
+dist/
+native/build/
+native/godot-cpp/
+*.o
+*.so
+*.dll
+*.obj
+.sconsign.dblite
+addons/neuma_native/neuma.gdextension
+addons/neuma_native/bin/
+
+*.os

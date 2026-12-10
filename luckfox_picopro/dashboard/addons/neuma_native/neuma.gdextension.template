@@ -1,0 +1,10 @@
+[configuration]
+entry_symbol = "neuma_library_init"
+compatibility_minimum = "4.4"
+reloadable = false
+
+[libraries]
+linux.debug.x86_64 = "res://addons/neuma_native/bin/linux/libneuma.linux.template_debug.x86_64.so"
+linux.release.x86_64 = "res://addons/neuma_native/bin/linux/libneuma.linux.template_release.x86_64.so"
+windows.debug.x86_64 = "res://addons/neuma_native/bin/windows/neuma.windows.template_debug.x86_64.dll"
+windows.release.x86_64 = "res://addons/neuma_native/bin/windows/neuma.windows.template_release.x86_64.dll"
