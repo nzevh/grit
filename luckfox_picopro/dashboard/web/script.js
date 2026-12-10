@@ -40,7 +40,7 @@ set('legend',[...CLASSES.map(c=>({id:c.id,name:c.name,color:c.hex})),{id:'tof',n
 // ============================================================================
 const viewportEl = $('#viewportContainer');
 const canvasEl   = $('#webgl-canvas');
-const BG = 0x202225;
+const BG = 0x101010;
 let lastRenderTime = 0;
 let sceneNeedsRender = true;
 const invalidateRender = () => { sceneNeedsRender = true; };
@@ -93,13 +93,13 @@ controls.dampingFactor = DEVICE_PROFILE.lowPower ? 0.10 : 0.07;
 controls.maxPolarAngle = Math.PI * 0.49;
 controls.addEventListener('change', invalidateRender);
 
-scene.add(new THREE.HemisphereLight(0xffffff, 0x526357, 1.55));
+scene.add(new THREE.HemisphereLight(0xffffff, 0x545454, 1.55));
 const keyLight = new THREE.DirectionalLight(0xffffff, 2.0);
 keyLight.position.set(5, -6, 9);
 scene.add(keyLight);
 
 // Reference guides only; terrain mapping continues to use 5 cm cells.
-const refGrid = new THREE.GridHelper(10, 100, 0x698274, 0x3a4042);
+const refGrid = new THREE.GridHelper(10, 100, 0x646464, 0x353535);
 refGrid.material.toneMapped = false;
 refGrid.rotation.x = Math.PI / 2;
 refGrid.position.z = -0.003;
@@ -233,14 +233,14 @@ function buildChassisKit(envMap) {
     return m;
   };
   const M = {
-    acrylic: mat({ color: 0x292f2c, roughness: 0.16, metalness: 0, clearcoat: 1, clearcoatRoughness: 0.06 }, 1.1),
+    acrylic: mat({ color: 0x303030, roughness: 0.16, metalness: 0, clearcoat: 1, clearcoatRoughness: 0.06 }, 1.1),
     steel: mat({ color: 0xc6c9ce, roughness: 0.3, metalness: 1 }),
     steelDark: mat({ color: 0x7c8086, roughness: 0.4, metalness: 1 }),
     brass: mat({ color: 0xd2a15c, roughness: 0.32, metalness: 1 }),
     zinc: mat({ color: 0xbfc2c8, roughness: 0.42, metalness: 0.9 }),
     black: mat({ color: 0x0e0e0e, roughness: 0.55, metalness: 0.5 }, 0.6),
     bracket: mat({ color: 0x141414, roughness: 0.5, metalness: 0.6 }, 0.7),
-    rubber: mat({ color: 0x222522, roughness: 0.9, metalness: 0, side: THREE.DoubleSide }, 0.35),
+    rubber: mat({ color: 0x242424, roughness: 0.9, metalness: 0, side: THREE.DoubleSide }, 0.35),
     tread: mat({ color: 0x4a4a4a, roughness: 0.9, metalness: 0 }, 0.4),
     rim: mat({ color: 0x151515, roughness: 0.3, metalness: 0.35 }, 1.4),
     dish: mat({ color: 0x6a6e74, roughness: 0.4, metalness: 0.9 }, 1.0),
@@ -1252,7 +1252,7 @@ const overviewTiles = new Map();
 function drawMissionOverview() {
   if(!get('overviewOpen')||!$('#overviewCanvas'))return;
   const canvas = $('#overviewCanvas'), ctx = canvas.getContext('2d');
-  ctx.fillStyle = '#101714'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = '#101010'; ctx.fillRect(0, 0, canvas.width, canvas.height);
   const tiles = Array.from(overviewTiles.values());
   let minX = state.x - 2, maxX = state.x + 2, minY = state.y - 2, maxY = state.y + 2;
   for (const [x,y] of tiles) { minX=Math.min(minX,x); maxX=Math.max(maxX,x+1.6); minY=Math.min(minY,y); maxY=Math.max(maxY,y+1.6); }
@@ -1261,7 +1261,7 @@ function drawMissionOverview() {
   ctx.fillStyle='#4db380';
   for (const [x,y] of tiles) ctx.fillRect(xx(x),yy(y+1.6),Math.max(1,1.6*scale-1),Math.max(1,1.6*scale-1));
   ctx.fillStyle='#f8cf76'; ctx.beginPath(); ctx.arc(xx(state.x),yy(state.y),5,0,Math.PI*2);ctx.fill();
-  ctx.fillStyle='#d0d9d4';ctx.font='12px monospace';ctx.fillText('NORTH +Y ↑',12,16);
+  ctx.fillStyle='#e0e0e0';ctx.font='12px monospace';ctx.fillText('NORTH +Y ↑',12,16);
   text('#overviewStats', state.missionMapped.toLocaleString()+' stored cells · '+state.missionTiles.toLocaleString()+' stored tiles · '+tiles.length.toLocaleString()+' observed tiles');
 }
 function ingestLuckfoxVoxelDeltas(cells) {
@@ -2175,7 +2175,7 @@ function drawSensorsView() {
         const i = r * 8 + c, d = state.tofDistsMm[i], st = state.tofStatus[i];
         if (st === 5 || st === 9) valid++;
         const norm = clamp((d - 120) / 600, 0, 1);
-        ctx.fillStyle = (st === 5 || st === 9) ? `rgba(77,179,128,${0.2 + 0.6 * (1 - norm)})` : '#242825';
+        ctx.fillStyle = (st === 5 || st === 9) ? `rgba(77,179,128,${0.2 + 0.6 * (1 - norm)})` : '#242424';
         ctx.fillRect(8 + c * cw + 1, 8 + r * ch + 1, cw - 2, ch - 2);
         ctx.fillStyle = '#fff';
         ctx.fillText((st === 5 || st === 9) ? `${d}` : "—", 8 + c * cw + cw * 0.5, 8 + r * ch + ch * 0.62);

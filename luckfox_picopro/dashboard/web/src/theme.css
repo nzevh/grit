@@ -3,25 +3,26 @@
 
 /* shadcn-compatible semantic tokens, intentionally green / white / black. */
 :root {
-  --background: #090b0a;
-  --foreground: #eff6f1;
-  --card: #141914;
-  --card-foreground: #eff6f1;
-  --popover: #161b17;
-  --popover-foreground: #eff6f1;
-  --primary: #8cebaf;
-  --primary-foreground: #0b1a10;
-  --secondary: #222b24;
-  --secondary-foreground: #e7f2e9;
-  --muted: #1b231d;
-  --muted-foreground: #a3b5a8;
-  --accent: #9bf1bb;
-  --accent-foreground: #102317;
+  --background: #090909;
+  --foreground: #fafafa;
+  --card: #111111;
+  --card-foreground: #fafafa;
+  --popover: #171717;
+  --popover-foreground: #fafafa;
+  --primary: #fafafa;
+  --primary-foreground: #090909;
+  --secondary: #202020;
+  --secondary-foreground: #fafafa;
+  --muted: #191919;
+  --muted-foreground: #a3a3a3;
+  --accent: #65d995;
+  --accent-foreground: #fafafa;
+  --ui-hover: #262626;
   --destructive: #b92e39;
-  --border: #303b33;
-  --input: #405047;
-  --ring: #a0efba;
-  --radius: 0.75rem;
+  --border: #303030;
+  --input: #363636;
+  --ring: #65d995;
+  --radius: 0.45rem;
 }
 @theme inline {
   --color-background: var(--background);
@@ -36,7 +37,7 @@
   --color-secondary-foreground: var(--secondary-foreground);
   --color-muted: var(--muted);
   --color-muted-foreground: var(--muted-foreground);
-  --color-accent: var(--accent);
+  --color-accent: var(--ui-hover);
   --color-accent-foreground: var(--accent-foreground);
   --color-destructive: var(--destructive);
   --color-border: var(--border);
