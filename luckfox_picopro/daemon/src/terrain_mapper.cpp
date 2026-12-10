@@ -139,26 +139,31 @@ bool TerrainMapper::interpolatePose(uint64_t timestamp_us, PosePayload& out_pose
         return true;
     }
 
-    for (size_t i = 1; i < pose_ring_.size(); ++i) {
-        const auto& p0 = pose_ring_[i - 1];
-        const auto& p1 = pose_ring_[i];
-        if (timestamp_us >= p0.timestamp_us && timestamp_us <= p1.timestamp_us) {
-            const double dt = static_cast<double>(p1.timestamp_us - p0.timestamp_us);
-            const float alpha = (dt > 0.0) ? static_cast<float>((timestamp_us - p0.timestamp_us) / dt) : 0.0f;
-
-            out_pose.timestamp_us = timestamp_us;
-            out_pose.x          = p0.x          + alpha * (p1.x - p0.x);
-            out_pose.y          = p0.y          + alpha * (p1.y - p0.y);
-            out_pose.z          = p0.z          + alpha * (p1.z - p0.z);
-            out_pose.yaw        = lerpAngleRad(p0.yaw, p1.yaw, alpha);
-            out_pose.pitch      = p0.pitch      + alpha * (p1.pitch - p0.pitch);
-            out_pose.roll       = p0.roll       + alpha * (p1.roll - p0.roll);
-            out_pose.speed      = p0.speed      + alpha * (p1.speed - p0.speed);
-            out_pose.slip_score = p0.slip_score + alpha * (p1.slip_score - p0.slip_score);
-            return true;
-        }
+    // The pose history is timestamp-ordered; binary search also scales to
+    // the longer history used when rebuilding a corrected map.
+    const auto upper = std::lower_bound(pose_ring_.begin(), pose_ring_.end(), timestamp_us,
+        [](const PosePayload& p, uint64_t t) { return p.timestamp_us < t; });
+    if (upper == pose_ring_.end()) return false;
+    if (upper->timestamp_us == timestamp_us) {
+        out_pose = *upper;
+        return true;
     }
-    return false;
+    const auto& p1 = *upper;
+    const auto& p0 = *(upper - 1);
+    // Reject missing pose intervals rather than inventing a trajectory.
+    const auto gap_us = p1.timestamp_us - p0.timestamp_us;
+    if (!gap_us || gap_us > 100000) return false;
+    const float alpha = static_cast<float>(static_cast<double>(timestamp_us - p0.timestamp_us) / gap_us);
+    out_pose.timestamp_us = timestamp_us;
+    out_pose.x          = p0.x          + alpha * (p1.x - p0.x);
+    out_pose.y          = p0.y          + alpha * (p1.y - p0.y);
+    out_pose.z          = p0.z          + alpha * (p1.z - p0.z);
+    out_pose.yaw        = lerpAngleRad(p0.yaw, p1.yaw, alpha);
+    out_pose.pitch      = p0.pitch      + alpha * (p1.pitch - p0.pitch);
+    out_pose.roll       = p0.roll       + alpha * (p1.roll - p0.roll);
+    out_pose.speed      = p0.speed      + alpha * (p1.speed - p0.speed);
+    out_pose.slip_score = p0.slip_score + alpha * (p1.slip_score - p0.slip_score);
+    return true;
 }
 
 void TerrainMapper::fuseTofIntoGrid(const TofPayload& tof, const PosePayload& pose,
@@ -409,6 +414,10 @@ bool TerrainMapper::exportPlyAndCsv(const std::string& base_path, bool use_corre
         }
     }
     csv.close();
+    if (!csv) {
+        std::cerr << "[EXPORT] CSV write failed: " << base_path << ".csv\n";
+        return false;
+    }
 
     struct Tri { int32_t i0, i1, i2; };
     std::vector<Tri> faces;
@@ -453,6 +462,10 @@ bool TerrainMapper::exportPlyAndCsv(const std::string& base_path, bool use_corre
         ply << "3 " << f.i0 << " " << f.i1 << " " << f.i2 << "\n";
     }
     ply.close();
+    if (!ply) {
+        std::cerr << "[EXPORT] PLY write failed: " << base_path << ".ply\n";
+        return false;
+    }
 
     std::cout << "[EXPORT] Wrote " << vertices.size() << " vertices (" << faces.size()
               << " faces) to " << base_path << ".ply and .csv\n";

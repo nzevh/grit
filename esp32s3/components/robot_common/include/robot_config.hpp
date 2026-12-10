@@ -123,6 +123,8 @@ static_assert(kTrackWidthM > 0.02f && kTrackWidthM < 1.0f, "Track width outside 
 static_assert(kEncoderCountsPerRev > 0, "Encoder count must be positive");
 inline constexpr float    kMaxWheelSpeedMps     = 0.80f;
 inline constexpr uint64_t kCmdWatchdogTimeoutUs = 300000ULL;
+// Maximum age of the newest valid IMU sample before motion is inhibited.
+inline constexpr uint64_t kImuFreshnessTimeoutUs = 100000ULL;
 inline constexpr float    kCurrentEmaAlpha      = 0.15f;
 
 // Wi-Fi Credentials & UDP Telemetry Target

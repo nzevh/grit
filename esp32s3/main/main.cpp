@@ -83,6 +83,7 @@ static QueueHandle_t g_command_queue = nullptr;
 // Sticky until the control task consumes it; a later RUN cannot overwrite STOP.
 static std::atomic<bool> g_stop_requested{false};
 static std::atomic<bool> g_calibration_ready{false};
+static std::atomic<uint64_t> g_latest_imu_sample_us{0};
 static std::atomic<float> g_target_left{0}, g_target_right{0};
 static std::atomic<bool>     g_hw_estop_latched{false};
 static std::atomic<bool>     g_low_batt_latched{false};
@@ -170,6 +171,12 @@ static inline int16_t round_clamp_i16(float v) noexcept {
 }
 
 // -------------------- CORE 1: 15.6 Hz DSP & Raw 2 kHz Batch Task (Priority 18) --------------------
+static bool validImuSample(const ImuSample& s) {
+    return s.timestamp_us != 0 && std::isfinite(s.ax_g) && std::isfinite(s.ay_g) &&
+           std::isfinite(s.az_g) && std::isfinite(s.gx_rad_s) &&
+           std::isfinite(s.gy_rad_s) && std::isfinite(s.gz_rad_s) && std::isfinite(s.temp_c);
+}
+
 static void dsp_task(void* arg) {
     ESP_LOGI(TAG, "Calibrating stationary gyro bias for 3 seconds (keep robot still)...");
     double sum_gx = 0.0, sum_gy = 0.0, sum_gz = 0.0;
@@ -178,6 +185,7 @@ static void dsp_task(void* arg) {
     while (static_cast<uint64_t>(esp_timer_get_time()) - start_us < 3000000ULL) {
         ImuSample s{};
         while (g_imu_ring.pop(s)) {
+            if (!validImuSample(s)) continue;
             sum_gx += s.gx_rad_s;
             sum_gy += s.gy_rad_s;
             sum_gz += s.gz_rad_s;
@@ -206,6 +214,12 @@ static void dsp_task(void* arg) {
     while (true) {
         ImuSample s{};
         while (g_imu_ring.pop(s)) {
+            if (!validImuSample(s)) {
+                raw_idx = hop_idx = 0;
+                prev_sample_ts = 0;
+                g_dsp.init();
+                continue;
+            }
             // A discontinuity is not a contiguous 2 kHz training batch.
             if (prev_sample_ts && (s.timestamp_us <= prev_sample_ts || s.timestamp_us - prev_sample_ts > 1000)) {
                 raw_idx = hop_idx = 0;
@@ -226,6 +240,7 @@ static void dsp_task(void* arg) {
             g_accum_gz += gz_corr;
             g_accum_count++;
             portEXIT_CRITICAL(&g_imu_accum_mux);
+            g_latest_imu_sample_us.store(s.timestamp_us);
 
             if (raw_idx == 0) {
                 s_dsp_raw_batch.first_timestamp_us = s.timestamp_us;
@@ -313,8 +328,12 @@ static void control_and_pose_task(void* arg) {
         const bool battery_unavailable = !cfg::kBenchTestNoMotors &&
             (!battery_ts || g_latest_battery_v.load() < cfg::kBatteryLowCutoffVolts ||
              (now_us >= battery_ts && now_us - battery_ts > 500000));
+        const uint64_t imu_ts = g_latest_imu_sample_us.load();
+        const bool imu_unavailable = cfg::kEnableImu &&
+            (!imu_ts || (now_us >= imu_ts && now_us - imu_ts > cfg::kImuFreshnessTimeoutUs));
         const bool inhibit = pressed || reset || stop_requested || battery_unavailable ||
-                             g_low_batt_latched.load() || !g_calibration_ready.load();
+                             g_low_batt_latched.load() || !g_calibration_ready.load() ||
+                             imu_unavailable || !g_drive.healthy();
         safety.tick(now_us, cfg::kCmdWatchdogTimeoutUs, inhibit);
         TimedCommand incoming{};
         if (xQueueReceive(g_command_queue, &incoming, 0) == pdTRUE &&
@@ -331,6 +350,13 @@ static void control_and_pose_task(void* arg) {
         const bool motors_enabled = safety.enabled() && !cfg::kBenchTestNoMotors;
         DriveTelemetry telem{};
         g_drive.updatePid(dt_ctrl_s, motors_enabled, telem);
+        if (!g_drive.healthy()) {
+            safety.disarm();
+            g_run_state.store(safety.state());
+            g_target_left.store(0);
+            g_target_right.store(0);
+            xQueueReset(g_command_queue);
+        }
 
         portENTER_CRITICAL(&g_drive_telem_mux);
         g_latest_drive_telem = telem;
@@ -344,8 +370,10 @@ static void control_and_pose_task(void* arg) {
             const float dt_pose_s = std::clamp((now_us - prev_pose_us) * 1e-6f, 0.002f, 0.050f);
             prev_pose_us = now_us;
 
+            bool fresh_sample = false;
             portENTER_CRITICAL(&g_imu_accum_mux);
             if (g_accum_count > 0) {
+                fresh_sample = true;
                 const float inv_n = 1.0f / static_cast<float>(g_accum_count);
                 g_last_avg_ax = g_accum_ax * inv_n;
                 g_last_avg_ay = g_accum_ay * inv_n;
@@ -359,6 +387,9 @@ static void control_and_pose_task(void* arg) {
             }
             portEXIT_CRITICAL(&g_imu_accum_mux);
 
+            // Never integrate stale inertial samples or invalid drive feedback.
+            if (!g_drive.healthy() || (cfg::kEnableImu &&
+                (!fresh_sample || imu_unavailable || !g_calibration_ready.load()))) continue;
             PosePayload pose{};
             SlipCues cues{};
             g_pose_est.update(now_us, dt_pose_s,
@@ -386,7 +417,8 @@ static void control_and_pose_task(void* arg) {
 // -------------------- CORE 0: 25 Hz 2x/4x INA226 & MMC5983MA Task on I2C_NUM_1 --------------------
 static void i2c_housekeeping_task(void* arg) {
     float current_ema = 0.0f;
-    float batt_v_ema  = 3.70f * cfg::kBatteryCellCount;
+    float batt_v_ema  = 0.0f;
+    bool have_battery_sample = false;
     uint32_t low_batt_consec = 0;
 
     while (true) {
@@ -395,6 +427,7 @@ static void i2c_housekeeping_task(void* arg) {
             float best_v  = 0.0f;
             uint8_t ok_reads = 0;
             uint8_t expected_reads = 0;
+            uint8_t online_mask = 0;
 
             for (size_t i = 0; i < cfg::kNumDriveWheels; ++i) {
                 if (!cfg::kEnableInaWheel[i] || !g_ina[i].isOnline()) {
@@ -403,24 +436,31 @@ static void i2c_housekeeping_task(void* arg) {
                 }
                 expected_reads++;
                 float amps = 0.0f, volts = 0.0f;
-                if (g_ina[i].readCurrentAndVoltage(amps, volts) == ESP_OK) {
+                if (g_ina[i].readCurrentAndVoltage(amps, volts) == ESP_OK &&
+                    std::isfinite(amps) && std::isfinite(volts) && volts >= 0.0f) {
+                    online_mask |= static_cast<uint8_t>(1u << i);
                     const float abs_a = std::fabs(amps);
                     g_latest_ina_amps[i].store(abs_a, std::memory_order_relaxed);
                     total_i += abs_a;
                     if (volts > best_v) best_v = volts;
                     ok_reads++;
                 } else {
+                    g_latest_ina_amps[i].store(0.0f, std::memory_order_relaxed);
                     g_i2c_error_count.fetch_add(1, std::memory_order_relaxed);
                 }
             }
+            g_ina_online_mask.store(online_mask, std::memory_order_relaxed);
 
             if (ok_reads > 0) {
-                if (std::isfinite(best_v) && best_v > 2.0f) g_battery_last_valid_us.store(static_cast<uint64_t>(esp_timer_get_time()));
                 current_ema = cfg::kCurrentEmaAlpha * total_i + (1.0f - cfg::kCurrentEmaAlpha) * current_ema;
                 g_latest_current_ema_a.store(current_ema, std::memory_order_relaxed);
 
-                batt_v_ema = (best_v > 2.0f) ? (0.08f * best_v + 0.92f * batt_v_ema) : best_v;
-                g_latest_battery_v.store(batt_v_ema, std::memory_order_relaxed);
+                batt_v_ema = have_battery_sample && best_v > 2.0f
+                    ? 0.08f * best_v + 0.92f * batt_v_ema : best_v;
+                have_battery_sample = best_v > 2.0f;
+                g_latest_battery_v.store(batt_v_ema);
+                if (have_battery_sample) g_battery_last_valid_us.store(static_cast<uint64_t>(esp_timer_get_time()));
+                else g_battery_last_valid_us.store(0);
 
                 if (!cfg::kBenchTestNoMotors && best_v > 2.0f) {
                     if (batt_v_ema < cfg::kBatteryLowCutoffVolts) {
@@ -435,8 +475,13 @@ static void i2c_housekeeping_task(void* arg) {
                         g_low_batt_latched.store(false, std::memory_order_relaxed);
                     }
                 }
-            } else if (expected_reads > 0) {
-                g_i2c_error_count.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                have_battery_sample = false;
+                g_battery_last_valid_us.store(0);
+                g_latest_battery_v.store(0);
+                g_latest_current_ema_a.store(0);
+                current_ema = 0;
+                if (expected_reads > 0) g_i2c_error_count.fetch_add(1, std::memory_order_relaxed);
             }
 
             if (cfg::kEnableMagnetometer && g_boot_mag_ok) {
