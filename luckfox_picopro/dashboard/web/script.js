@@ -8,9 +8,8 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
 import { STLLoader } from 'three/addons/loaders/STLLoader.js';
+import { renderSensorWidgets } from './src/components/SensorWidgets.jsx';
 
-// Signals index.html's watchdog that the module loaded and parsed.
-window.__neumaBooted = true;
 
 const $  = (sel) => document.querySelector(sel);
 const $$ = (sel) => document.querySelectorAll(sel);
@@ -56,7 +55,7 @@ $('#legendRows').innerHTML =
 // ============================================================================
 const viewportEl = $('#viewportContainer');
 const canvasEl   = $('#webgl-canvas');
-const BG = 0x101310;
+const BG = 0x17201a;
 let lastRenderTime = 0;
 let sceneNeedsRender = true;
 const invalidateRender = () => { sceneNeedsRender = true; };
@@ -109,12 +108,14 @@ controls.dampingFactor = DEVICE_PROFILE.lowPower ? 0.10 : 0.07;
 controls.maxPolarAngle = Math.PI * 0.49;
 controls.addEventListener('change', invalidateRender);
 
-scene.add(new THREE.HemisphereLight(0xffffff, 0x0a0a0a, 0.95));
-const keyLight = new THREE.DirectionalLight(0xffffff, 1.3);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x526357, 1.55));
+const keyLight = new THREE.DirectionalLight(0xffffff, 2.0);
 keyLight.position.set(5, -6, 9);
 scene.add(keyLight);
 
-const refGrid = new THREE.GridHelper(10, 20, 0x2f2f2f, 0x1a1a1a);
+// Reference guides only; terrain mapping continues to use 5 cm cells.
+const refGrid = new THREE.GridHelper(10, 100, 0x65916f, 0x34483a);
+refGrid.material.toneMapped = false;
 refGrid.rotation.x = Math.PI / 2;
 refGrid.position.z = -0.003;
 scene.add(refGrid);
@@ -247,14 +248,14 @@ function buildChassisKit(envMap) {
     return m;
   };
   const M = {
-    acrylic: mat({ color: 0x0a0a0b, roughness: 0.16, metalness: 0, clearcoat: 1, clearcoatRoughness: 0.06 }, 1.1),
+    acrylic: mat({ color: 0x292f2c, roughness: 0.16, metalness: 0, clearcoat: 1, clearcoatRoughness: 0.06 }, 1.1),
     steel: mat({ color: 0xc6c9ce, roughness: 0.3, metalness: 1 }),
     steelDark: mat({ color: 0x7c8086, roughness: 0.4, metalness: 1 }),
     brass: mat({ color: 0xd2a15c, roughness: 0.32, metalness: 1 }),
     zinc: mat({ color: 0xbfc2c8, roughness: 0.42, metalness: 0.9 }),
     black: mat({ color: 0x0e0e0e, roughness: 0.55, metalness: 0.5 }, 0.6),
     bracket: mat({ color: 0x141414, roughness: 0.5, metalness: 0.6 }, 0.7),
-    rubber: mat({ color: 0x0b0b0b, roughness: 0.9, metalness: 0, side: THREE.DoubleSide }, 0.35),
+    rubber: mat({ color: 0x222522, roughness: 0.9, metalness: 0, side: THREE.DoubleSide }, 0.35),
     tread: mat({ color: 0x4a4a4a, roughness: 0.9, metalness: 0 }, 0.4),
     rim: mat({ color: 0x151515, roughness: 0.3, metalness: 0.35 }, 1.4),
     dish: mat({ color: 0x6a6e74, roughness: 0.4, metalness: 0.9 }, 1.0),
@@ -1730,7 +1731,7 @@ $$('.preset-btn').forEach((b) => b.addEventListener('click', () => setTargetSpee
 
 // Keyboard
 window.addEventListener('keydown', (e) => {
-  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+  if (e.target.closest?.('input, select, textarea, [contenteditable=true]') || $('.modal-backdrop.open')) return;
   const k = e.key.toLowerCase();
   if (k === '1') return switchWorkspace('view-map');
   if (k === '2') return switchWorkspace('view-sensors');
@@ -1740,6 +1741,7 @@ window.addEventListener('keydown', (e) => {
   if (k === 'r') return togglePanel('hide-right', '#toggleRightBtn');
   if (k === 'b') return togglePanel('hide-dock',  '#toggleDockBtn');
   if (k === ' ') {
+    if (e.target.closest?.('button')) return;
     e.preventDefault();
     if (e.repeat) return;
     setRunState(state.runState === 1 ? 2 : 1);
@@ -2006,8 +2008,9 @@ $('#applyLoopClosureBtn').addEventListener('click', (e) => {
 // ============================================================================
 // 7b. REAL ROVER MODEL (.glb / .gltf / .obj / .stl) — falls back to the box rover
 // ============================================================================
+const bundledRover = import.meta.glob('./models/rover.glb', { eager: true, query: '?url', import: 'default' });
 const ROVER_MODEL = {
-  url: './rover.glb',        // drop your export next to index.html with this name
+  url: bundledRover['./models/rover.glb'] || import.meta.env.VITE_DEFAULT_ROVER_URL || null,
   lengthM: 0.15,             // real overall length (kit is ~150 mm); a loaded model is scaled to this
   upAxisX: 90,               // degrees about X: 90 turns a Y-up export into Z-up, 0 if already Z-up
   yawDeg: 0,                 // extra yaw so the nose points along +X (use [ and ] to fix live)
@@ -2103,10 +2106,8 @@ function loadRoverFromUrl(url, nameHint) {
   }
 }
 
-// Auto-load ./rover.glb if it exists; stay on the box rover otherwise.
-fetch(ROVER_MODEL.url, { method: 'HEAD' })
-  .then((r) => { if (r.ok) loadRoverFromUrl(ROVER_MODEL.url, 'rover.glb'); })
-  .catch(() => {});
+// Without an optional bundled/configured model, use the built-in chassis.
+if (ROVER_MODEL.url) loadRoverFromUrl(ROVER_MODEL.url, 'rover.glb');
 
 $('#modelInput')?.addEventListener('change', (e) => {
   const file = e.target.files?.[0];
@@ -2181,7 +2182,6 @@ function clearSensorTraces() { for(const channels of Object.values(sensorTraces)
 function recordSensorTrace(key,values) {
   sensorTraces[key].forEach((arr,i)=>{arr.copyWithin(0,1);arr[arr.length-1]=Number.isFinite(values[i])?values[i]:NaN;});
 }
-const instrumentNodes=new Map();
 function sensorStatus(bit) {
   if(!state.hardwareSession) return ['SIMULATED','demo',true];
   if(!fresh(state.lastDiagAt) || !fresh(state.lastSensorDetailAt) || !state.sensorDetail) return ['UNAVAILABLE','stale',false];
@@ -2240,42 +2240,22 @@ function sensorRows() {
   return rows;
 }
 let selectedZone=0;
-const zoneNodes=[];
-for(let i=0;i<64;i++){
-  const el=document.createElement('button');el.className='sensor-zone';el.type='button';el.setAttribute('aria-pressed',String(i===0));el.innerHTML='<strong>—</strong><span>Z'+String(i+1).padStart(2,'0')+'</span>';
-  el.addEventListener('click',()=>{selectedZone=i;renderSensorInventory();});$('#sensorZones').append(el);zoneNodes.push(el);
-}
 function renderSensorInventory() {
   const demo=!state.hardwareSession;
   const ageText=v=>demo?'Simulated':Number.isFinite(v)?Math.round(Math.max(0,performance.now()-v))+' ms':'Unavailable';
   text('#sensorSource',demo?'SIMULATED':fresh(state.lastDiagAt)?'MEASURED TELEMETRY':'TELEMETRY STALE');
   text('#sensorFeed',demo?'Hardware twin':state.wsConnected?'ESP32 diagnostics':'Disconnected');
   text('#sensorDiagAge',ageText(state.lastDiagAt));text('#sensorDetailAge',ageText(state.lastSensorDetailAt));text('#sensorTofAge',ageText(state.lastTofAt));
-  for(const row of sensorRows()){
-    let node=instrumentNodes.get(row.id);
-    if(!node){
-      node=document.createElement('article');node.className='instrument';
-      node.innerHTML='<div class="instrument-head"><div><h4></h4><div class="instrument-meta"></div></div><span class="instrument-status"></span></div><div class="instrument-values"></div><div class="instrument-note"></div>';
-      node.querySelector('h4').textContent=row.name;
-      node.querySelector('.instrument-meta').textContent=row.meta;
-      node.querySelector('.instrument-note').textContent=row.note;
-      for(const [label] of row.vals){const item=document.createElement('div');item.className='instrument-value';const span=document.createElement('span');span.textContent=label;item.append(span,document.createElement('strong'));node.querySelector('.instrument-values').append(item);}
-      $('#sensorInventory').append(node);instrumentNodes.set(row.id,node);
-    }
-    node.querySelector('h4').textContent=row.name;
-    node.querySelector('.instrument-note').textContent=row.note;
-    const status=node.querySelector('.instrument-status');status.textContent=row.status[0];status.dataset.tone=row.status[1];
-    node.querySelectorAll('.instrument-value strong').forEach((el,i)=>el.textContent=row.status[2]?row.vals[i][1]:'—');
-  }
   const hasTof=demo||(sensorStatus(8)[2]&&fresh(state.lastTofAt));
   let count=0;
-  zoneNodes.forEach((el,i)=>{
-    const valid=hasTof&&[5,9].includes(state.tofStatus[i])&&state.tofDistsMm[i]>0;
+  const zones=Array.from({length:64},(_,index)=>{
+    const valid=hasTof&&[5,9].includes(state.tofStatus[index])&&state.tofDistsMm[index]>0;
     if(valid)count++;
-    el.dataset.valid=String(valid);el.setAttribute('aria-pressed',String(i===selectedZone));
-    el.querySelector('strong').textContent=valid?String(state.tofDistsMm[i]):'—';
-    el.querySelector('span').textContent='Z'+String(i+1).padStart(2,'0')+(hasTof?' · S'+state.tofStatus[i]:'');
-    el.setAttribute('aria-label','Zone '+(i+1)+(hasTof?', status '+state.tofStatus[i]+', '+(valid?state.tofDistsMm[i]+' mm':'invalid'):', unavailable'));
+    return {index,valid,available:hasTof,status:state.tofStatus[index],distance:state.tofDistsMm[index]};
+  });
+  renderSensorWidgets(sensorRows(),zones,selectedZone,index=>{
+    selectedZone=index;
+    renderSensorInventory();
   });
   text('#sensorTofSummary',hasTof?count+' of 64 valid zones':'No fresh ToF frame');
   text('#sensorZoneDetail','Zone '+(selectedZone+1)+' · row '+(Math.floor(selectedZone/8)+1)+' · column '+(selectedZone%8+1)+(hasTof?' · raw status '+state.tofStatus[selectedZone]+' · raw distance '+state.tofDistsMm[selectedZone]+' mm':' · unavailable'));
