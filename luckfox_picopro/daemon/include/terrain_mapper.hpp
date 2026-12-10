@@ -60,9 +60,9 @@ public:
     // Drains up to `max_count` modified 5cm cells for live WebSocket dashboard streaming
     std::vector<CellDelta> popDirtyCells(size_t max_count = 64);
 
-    uint32_t mappedCellCount() const noexcept { return mapped_cell_count_; }
-    uint32_t wheelCrossedCount() const noexcept { return wheel_crossed_count_; }
-    float    zDriftOffsetM() const noexcept { return z_drift_offset_m_; }
+    uint32_t mappedCellCount() const { std::lock_guard<std::mutex> lock(mutex_); return mapped_cell_count_; }
+    uint32_t wheelCrossedCount() const { std::lock_guard<std::mutex> lock(mutex_); return wheel_crossed_count_; }
+    float zDriftOffsetM() const { std::lock_guard<std::mutex> lock(mutex_); return z_drift_offset_m_; }
 
 private:
     bool interpolatePose(uint64_t timestamp_us, PosePayload& out_pose) const;

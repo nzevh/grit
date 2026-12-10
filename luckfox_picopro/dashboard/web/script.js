@@ -893,7 +893,7 @@ const state = {
   wsConnected: false,
   liveTelemetrySeen: false,
   mode2Live: true,
-  runState: 1,          // 0 stopped, 1 running, 2 paused
+  runState: 0,          // 0 stopped, 1 running, 2 paused
   selectedSurfMenu: 0,  // 0..4 explicit, 5 auto
   driveMode: 'sim',
   followCam: true,
@@ -938,7 +938,8 @@ const state = {
 };
 
 // ToF ray directions in body frame (8x8, 45 deg FOV, 35 deg down-tilt)
-const TOF_MOUNT_X = 0.085, TOF_MOUNT_Z = 0.140;
+const TRACK_WIDTH_M = 0.145; // Match robot_config.hpp
+const TOF_MOUNT_X = 0.085, TOF_MOUNT_Z = 0.115;
 const TOF_TILT = (35 * Math.PI) / 180;
 const tofRaysBody = [];
 {
@@ -994,7 +995,7 @@ function computeWheelCommands(dt) {
       while (diff < -Math.PI) diff += 2 * Math.PI;
       turn = clamp(diff * 2.2, -1.6, 1.6);
     }
-    const halfDiff = 0.5 * (turn * 1.25) * 0.126;
+    const halfDiff = 0.5 * (turn * 1.25) * TRACK_WIDTH_M;
     vL = base - halfDiff; vR = base + halfDiff;
   }
   state.cmdVLeft = vL;
@@ -1033,7 +1034,7 @@ function updateKitAnimation(dt) {
   kitRig.spinL.rotation.y = -kitRig.angL;   // left side is mounted rotated 180 deg about Z
   kitRig.spinR.rotation.y = kitRig.angR;
   const v = 0.5 * (state.vLeft + state.vRight);
-  const w = (state.vRight - state.vLeft) / 0.126;
+  const w = (state.vRight - state.vLeft) / TRACK_WIDTH_M;
   for (const c of kitRig.casters) {
     const vx = v - w * c.y * 0.001, vy = w * c.x * 0.001;
     const sp = Math.hypot(vx, vy);
@@ -1054,7 +1055,7 @@ function stepHardwareTwin(dt) {
   }
 
   state.runElapsedSec += dt;
-  const trackB = 0.126;
+  const trackB = TRACK_WIDTH_M;
 
   state.vLeft  += (state.cmdVLeft  - state.vLeft)  * Math.min(1, dt * 14);
   state.vRight += (state.cmdVRight - state.vRight) * Math.min(1, dt * 14);
@@ -1082,7 +1083,7 @@ function stepHardwareTwin(dt) {
   const kPose = Math.min(1, dt * 25);                                            // light smoothing, no teleporting
   state.z += (zW - state.z) * kPose;
   state.pitch += (-Math.atan2(zF - zW, 0.087) - state.pitch) * kPose;           // nose-up slope = negative about +Y
-  state.roll += (Math.atan2(zL - zR, 0.126) - state.roll) * kPose;              // left side high = positive roll
+  state.roll += (Math.atan2(zL - zR, TRACK_WIDTH_M) - state.roll) * kPose;              // left side high = positive roll
   const envHere = sampleTrueEnvironment(state.x, state.y);
 
   const activeSurfId = state.selectedSurfMenu < 5 ? state.selectedSurfMenu : envHere.surfClass;
@@ -1265,6 +1266,7 @@ function handleBridgeMessage(d) {
   switch (d.type) {
     case 'esp32_sys_diag': {
       state.liveTelemetrySeen = true;
+      $('#connText').textContent = 'LIVE · ESP32 ' + (['STOPPED', 'RUNNING', 'PAUSED'][d.run_state] || 'UNKNOWN');
       state.numWheels = d.num_wheels || 2;
       state.battVolts = d.batt_v;
       state.inaAmps = d.ina_amps || [0, 0, 0, 0];
@@ -1301,6 +1303,7 @@ function handleBridgeMessage(d) {
       break;
     case 'neuma_dual_telemetry':
       state.liveTelemetrySeen = true;
+      $('#connText').textContent = 'LIVE · ESP32 ' + (['STOPPED', 'RUNNING', 'PAUSED'][d.run_state] || 'UNKNOWN');
       state.npuClass = d.npu_class; state.npuConf = d.npu_conf; state.npuInferMs = d.npu_ms;
       if (Array.isArray(d.probs)) state.npuProbs = d.probs;
       state.lfCpu = d.lf_cpu; state.lfTemp = d.lf_temp; state.lfRamMb = d.lf_ram_mb;
@@ -1351,16 +1354,21 @@ $('#connectBridgeBtn').addEventListener('click', () => {
   $('#conn-modal').classList.remove('open');
   try {
     if (wsConn) wsConn.close();
-    wsConn = new WebSocket(url);
-    wsConn.onopen = () => {
+    const conn = new WebSocket(url);
+    wsConn = conn;
+    conn.onopen = () => {
+      if (wsConn !== conn) return;
+      setRunState(0);
       state.wsConnected = true;
       setDriveMode('manual');
       $('#connDot').classList.add('live');
-      $('#connText').textContent = `LIVE · ${url.replace('ws://', '')}`;
+      $('#connText').textContent = 'CONNECTED · awaiting hardware telemetry';
       toast('Bridge connected — drive set to MANUAL');
       pushCommandToBridge(0);
     };
-    wsConn.onclose = () => {
+    conn.onclose = () => {
+      if (wsConn !== conn) return;
+      setRunState(0);
       state.wsConnected = false;
       state.liveTelemetrySeen = false;
       state.isRecording = false;
@@ -1368,8 +1376,9 @@ $('#connectBridgeBtn').addEventListener('click', () => {
       $('#connText').textContent = 'HARDWARE TWIN';
       updateRecUi();
     };
-    wsConn.onerror = () => toast('Bridge unreachable — start telemetry_websocket_bridge.py');
-    wsConn.onmessage = (ev) => {
+    conn.onerror = () => toast('Bridge unreachable — start telemetry_websocket_bridge.py');
+    conn.onmessage = (ev) => {
+      if (wsConn !== conn) return;
       try { handleBridgeMessage(JSON.parse(ev.data)); } catch (err) { console.warn('bridge message error', err); }
     };
   } catch (_) {
@@ -1494,12 +1503,12 @@ $('#btnEstop').addEventListener('click', () => {
   setDriveMode('manual');
   if (state.isRecording) sendWsJson({ type: 'rec_pause' });
   pushCommandToBridge(0);
-  toast('E-STOP — motors zeroed');
+  toast('STOP requested — verify actual rover state');
 });
 $('#btnClearEstop').addEventListener('click', () => {
-  pushCommandToBridge(0x5A);
   setRunState(2);
-  toast('Sent clear_estop (0x5A) — state PAUSED');
+  pushCommandToBridge(0xA1);
+  toast('Arm requested at zero speed. Physical E-stop must be reset first.');
 });
 
 function setDriveMode(mode) {
@@ -1511,7 +1520,7 @@ function setDriveMode(mode) {
   $('#btnDriveManual').className = 'ctrl-btn' + (mode === 'manual' ? ' active' : '');
   $('#btnDriveCruise').className = 'ctrl-btn' + (mode === 'cruise' ? ' active' : '');
   $('#btnDriveSim').className    = 'ctrl-btn' + (mode === 'sim'    ? ' active' : '');
-  if (mode === 'cruise' && state.runState !== 1) setRunState(1);
+  if (mode === 'cruise' && !state.wsConnected && state.runState !== 1) setRunState(1);
 }
 $('#btnDriveManual').addEventListener('click', () => setDriveMode('manual'));
 $('#btnDriveCruise').addEventListener('click', () => setDriveMode('cruise'));
@@ -2368,7 +2377,7 @@ function animate(now) {
     simulationAccumulator -= SIM_STEP_MS;
     try {
       computeWheelCommands(dt);
-      if (!state.wsConnected || !state.liveTelemetrySeen) stepHardwareTwin(dt);
+      if (!state.wsConnected) stepHardwareTwin(dt);
       else if (state.runState === 1) state.runElapsedSec += dt;
       updateKitAnimation(dt);
     } catch (err) {
@@ -2500,3 +2509,5 @@ function updateHud() {
 }
 
 requestAnimationFrame(animate);
+window.addEventListener('blur', () => { if (state.wsConnected) setRunState(0); });
+document.addEventListener('visibilitychange', () => { if (document.hidden && state.wsConnected) setRunState(0); });

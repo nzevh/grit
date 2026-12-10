@@ -10,6 +10,8 @@ Project NEUMA — Dual-Board WebSocket Bridge & Steering-Aware Mode 1 .NPZ Recor
 import asyncio
 import datetime
 import json
+import math
+import re
 import os
 import socket
 import struct
@@ -22,7 +24,7 @@ import websockets
 ESP32_IP     = "192.168.4.1"
 ESP32_PORT   = 9999
 LUCKFOX_PORT = 9998
-WS_HOST      = "0.0.0.0"
+WS_HOST      = os.environ.get("NEUMA_WS_HOST", "127.0.0.1")
 WS_PORT      = 8765
 TRACK_B_M    = 0.145
 DATASET_ROOT = Path(__file__).resolve().parent / "dataset_npz"
@@ -94,6 +96,10 @@ class SteeringAwareRecorder:
         self.is_turning    = []
 
     def start(self, surface: str, surface_id: int, location: str, target_speed: float, duration_s: int):
+        if not all(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", part) for part in (surface, location)):
+            raise ValueError("Invalid recording path component")
+        if not 0 <= surface_id < 5 or not math.isfinite(target_speed) or not 0 <= target_speed <= 0.8 or not 1 <= duration_s <= 3600:
+            raise ValueError("Invalid recording parameters")
         self.reset()
         self.active       = True
         self.surface      = surface
@@ -108,7 +114,10 @@ class SteeringAwareRecorder:
         if not self.active or self.paused or run_state != 1:
             return
         ts0, dt_us, count, _surf_id, vl, vr, cur_ema, batt = STRUCT_IMU_HDR.unpack_from(payload, 0)
-        count = min(count, 32)
+        if not 1 <= count <= 32 or dt_us != 500 or _surf_id != self.surface_id or not all(map(math.isfinite, (vl, vr, cur_ema, batt))):
+            return
+        if self.ts_us and ts0 <= self.ts_us[-1]:
+            return
         cmd_w = (cmd_vr - cmd_vl) / TRACK_B_M
 
         offset = STRUCT_IMU_HDR.size
@@ -189,7 +198,7 @@ class SteeringAwareRecorder:
 CLIENTS = set()
 RECORDER = SteeringAwareRecorder()
 CMD_STATE = {
-    "logging_state": 2,   # Start PAUSED for safety
+    "logging_state": 0,   # Disarmed
     "surface_id": 0,
     "v_left": 0.0,
     "v_right": 0.0,
@@ -197,15 +206,56 @@ CMD_STATE = {
     "clear_estop": 0,
 }
 
-esp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-esp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-esp_sock.bind(("0.0.0.0", ESP32_PORT))
-esp_sock.setblocking(False)
+COMMAND_OWNER = None
+LAST_COMMAND = 0.0
+ARM_REQUESTED = False
+COMMAND_LEASE_SECONDS = 0.25
+esp_sock = lf_sock = None
 
-lf_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-lf_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-lf_sock.bind(("0.0.0.0", LUCKFOX_PORT))
-lf_sock.setblocking(False)
+def disarm_commands():
+    global ARM_REQUESTED
+    was_active = ARM_REQUESTED or CMD_STATE["logging_state"] != 0
+    ARM_REQUESTED = False
+    CMD_STATE.update(logging_state=0, v_left=0.0, v_right=0.0, clear_estop=0)
+
+    if was_active and esp_sock is not None:
+        try:
+            esp_sock.sendto(struct.pack("<BBBffBB", 0xA5, 0, CMD_STATE["surface_id"], 0., 0., 255, 0), (ESP32_IP, ESP32_PORT))
+        except OSError:
+            pass
+
+async def save_recording():
+    global RECORDER
+    old = RECORDER
+    old.active = False
+    RECORDER = SteeringAwareRecorder()
+    try:
+        saved = await asyncio.to_thread(old.stop_and_save)
+        await broadcast(saved)
+    except OSError as exc:
+        await broadcast({"type": "rec_error", "message": str(exc)})
+
+def validated_command(msg):
+    st, surf, mode = (int(msg.get(key, default)) for key, default in
+                      (("logging_state", 0), ("surface_id", 0), ("mode_cmd", 255)))
+    vl, vr = float(msg.get("v_left", 0)), float(msg.get("v_right", 0))
+    action = int(msg.get("clear_estop", 0))
+    if st not in (0, 1, 2) or not 0 <= surf <= 5 or mode not in (0, 1, 255):
+        raise ValueError("Invalid command state")
+    if not all(math.isfinite(v) and abs(v) <= 0.8 for v in (vl, vr)):
+        raise ValueError("Invalid wheel speed")
+    if action not in (0, 0xA1) or (action and (st != 2 or vl != 0 or vr != 0)):
+        raise ValueError("Invalid arm request")
+    return dict(logging_state=st, surface_id=surf, mode_cmd=mode,
+                v_left=vl if st == 1 else 0.0, v_right=vr if st == 1 else 0.0,
+                clear_estop=action)
+
+def open_udp(port):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("0.0.0.0", port))
+    sock.setblocking(False)
+    return sock
 
 
 async def broadcast(payload_dict: dict):
@@ -215,7 +265,7 @@ async def broadcast(payload_dict: dict):
     dead = set()
     for ws in list(CLIENTS):
         try:
-            await ws.send(msg)
+            await asyncio.wait_for(ws.send(msg), timeout=0.1)
         except Exception:
             dead.add(ws)
     CLIENTS.difference_update(dead)
@@ -225,23 +275,19 @@ async def esp32_cmd_heartbeat_loop():
     """Sends LaptopCmdPacket at 20 Hz (50 ms) to satisfy the ESP32-S3 300 ms watchdog."""
     while True:
         await asyncio.sleep(0.05)
-        # Auto-stop motors if no browser is connected
-        if not CLIENTS:
-            vl, vr, st = 0.0, 0.0, 2
-        else:
-            st = CMD_STATE["logging_state"]
-            vl = CMD_STATE["v_left"]  if st == 1 else 0.0
-            vr = CMD_STATE["v_right"] if st == 1 else 0.0
+        if COMMAND_OWNER not in CLIENTS or time.monotonic() - LAST_COMMAND > COMMAND_LEASE_SECONDS:
+            disarm_commands()
 
-        # Auto-complete timed Mode 1 recordings
+        # Disarm before any potentially slow dataset processing.
         if RECORDER.active and RECORDER.duration_s > 0:
-            if (time.monotonic() - RECORDER.t_start) >= RECORDER.duration_s:
-                CMD_STATE["logging_state"] = 2
-                CMD_STATE["v_left"] = 0.0
-                CMD_STATE["v_right"] = 0.0
-                saved = RECORDER.stop_and_save()
-                await broadcast(saved)
+            if time.monotonic() - RECORDER.t_start >= RECORDER.duration_s:
+                disarm_commands()
+                RECORDER.active = False
+                asyncio.create_task(save_recording())
 
+        st = CMD_STATE["logging_state"]
+        vl = CMD_STATE["v_left"] if st == 1 else 0.0
+        vr = CMD_STATE["v_right"] if st == 1 else 0.0
         clear_flag = CMD_STATE["clear_estop"]
         CMD_STATE["clear_estop"] = 0
 
@@ -263,10 +309,10 @@ async def udp_rx_loop():
         # 1. Drain ESP32-S3 UDP packets
         for _ in range(32):
             try:
-                data, _ = esp_sock.recvfrom(2048)
+                data, source = esp_sock.recvfrom(2048)
             except BlockingIOError:
                 break
-            if len(data) < 7 or data[0] != 0x5A:
+            if source[0] != ESP32_IP or len(data) < 7 or data[0] != 0x5A:
                 continue
             rx_crc = struct.unpack_from("<H", data, len(data) - 2)[0]
             if rx_crc != crc16_ccitt(data[:-2]):
@@ -318,21 +364,42 @@ async def udp_rx_loop():
 
 
 async def ws_handler(websocket):
+    global COMMAND_OWNER, LAST_COMMAND, ARM_REQUESTED
     CLIENTS.add(websocket)
     print(f"[WS] Client connected ({len(CLIENTS)} active)")
     try:
         async for raw in websocket:
-            msg = json.loads(raw)
-            t = msg.get("type")
-            if t == "cmd":
-                CMD_STATE["logging_state"] = int(msg.get("logging_state", 2))
-                CMD_STATE["surface_id"]    = int(msg.get("surface_id", 0))
-                CMD_STATE["v_left"]        = float(msg.get("v_left", 0.0))
-                CMD_STATE["v_right"]       = float(msg.get("v_right", 0.0))
-                CMD_STATE["mode_cmd"]      = int(msg.get("mode_cmd", 0xFF))
-                if int(msg.get("clear_estop", 0)) == 0x5A:
-                    CMD_STATE["clear_estop"] = 0x5A
-            elif t == "rec_start":
+            try:
+                msg = json.loads(raw)
+                if not isinstance(msg, dict):
+                    continue
+                t = msg.get("type")
+                if t == "cmd":
+                    command = validated_command(msg)
+                    if COMMAND_OWNER is None or COMMAND_OWNER not in CLIENTS or time.monotonic() - LAST_COMMAND > COMMAND_LEASE_SECONDS:
+                        disarm_commands()
+                        COMMAND_OWNER = websocket
+                    if COMMAND_OWNER is websocket:
+                        if command["logging_state"] == 0:
+                            disarm_commands()
+                        elif command["clear_estop"] == 0xA1:
+                            ARM_REQUESTED = True
+                            CMD_STATE.update(command)
+                        elif ARM_REQUESTED:
+                            if command["logging_state"] == 2:
+                                command["clear_estop"] = CMD_STATE["clear_estop"]
+                            CMD_STATE.update(command)
+                        else:
+                            disarm_commands()
+                        LAST_COMMAND = time.monotonic()
+                    continue
+                if COMMAND_OWNER is not websocket:
+                    continue
+            except (ValueError, TypeError, OverflowError):
+                if COMMAND_OWNER is websocket:
+                    disarm_commands()
+                continue
+            if t == "rec_start":
                 RECORDER.start(
                     surface=msg.get("surface", "tile"),
                     surface_id=int(msg.get("surface_id", 0)),
@@ -344,17 +411,28 @@ async def ws_handler(websocket):
                 CMD_STATE["surface_id"] = RECORDER.surface_id
                 await broadcast(RECORDER.status_dict())
             elif t == "rec_pause":
+                disarm_commands()
                 RECORDER.paused = True
                 await broadcast(RECORDER.status_dict())
+            elif t == "rec_resume":
+                RECORDER.paused = False
+                await broadcast(RECORDER.status_dict())
             elif t == "rec_stop_save":
-                saved = RECORDER.stop_and_save()
-                await broadcast(saved)
+                disarm_commands()
+                await save_recording()
+    except (ValueError, TypeError, OverflowError, OSError) as exc:
+        print(f"[WS] Rejected request: {exc}")
     finally:
+        if COMMAND_OWNER is websocket:
+            disarm_commands()
+            COMMAND_OWNER = None
         CLIENTS.discard(websocket)
         print(f"[WS] Client disconnected ({len(CLIENTS)} active)")
 
 
 async def main():
+    global esp_sock, lf_sock
+    esp_sock, lf_sock = open_udp(ESP32_PORT), open_udp(LUCKFOX_PORT)
     print(f"[NEUMA BRIDGE] WS ws://{WS_HOST}:{WS_PORT} | ESP32 UDP :{ESP32_PORT} | Luckfox UDP :{LUCKFOX_PORT}")
     print(f"[NEUMA BRIDGE] Saving Mode 1 .npz datasets under: {DATASET_ROOT}")
     async with websockets.serve(ws_handler, WS_HOST, WS_PORT):

@@ -152,9 +152,14 @@ def load_all_runs(data_dir: Path, trim_samples: int = TRIM_SAMPLES) -> WindowDat
 
     for fp_str in npz_files:
         fp = Path(fp_str)
-        d = np.load(fp, allow_pickle=True)
+        d = np.load(fp, allow_pickle=False)
 
+        if "synthetic" in d and bool(d["synthetic"]):
+            print(f"[WARN] Skipping synthetic run {fp.name}")
+            continue
         surf_id = _infer_surface_id(d, fp)
+        if not 0 <= surf_id < 5:
+            continue
         loc = _infer_location(d, fp)
         run_id = _scalar_str(d["run_id"], fp.stem) if "run_id" in d else fp.stem
         tgt_speed = float(np.asarray(d["target_speed_m_s"]).item()) if "target_speed_m_s" in d else 0.35
@@ -195,9 +200,11 @@ def load_all_runs(data_dir: Path, trim_samples: int = TRIM_SAMPLES) -> WindowDat
 
             for start in range(s_idx, e_idx - WIN_LEN + 1, HOP_LEN):
                 end = start + WIN_LEN
-                mean_spd = float(np.mean(np.abs(0.5 * (v_left[start:end] + v_right[start:end]))))
-                mean_cur = float(np.mean(cur_ema[start:end]))
-                mean_abs_gz = float(np.mean(np.abs(gz[start:end])))
+                if "timestamp_us" in d and np.any(np.diff(d["timestamp_us"][start:end]) != 500):
+                    continue
+                mean_spd = float(abs(0.5 * (v_left[end-1] + v_right[end-1])))
+                mean_cur = float(cur_ema[end-1])
+                mean_abs_gz = float(np.mean(np.abs(gz[end-HOP_LEN:end])))
                 mean_vdiff = float(np.mean(np.abs(v_right[start:end] - v_left[start:end])))
                 mean_cmd_vdiff = float(np.mean(np.abs(cmd_vr[start:end] - cmd_vl[start:end])))
 
@@ -229,14 +236,9 @@ def load_all_runs(data_dir: Path, trim_samples: int = TRIM_SAMPLES) -> WindowDat
             labels = np.asarray(d["labels"], dtype=np.int64) if "labels" in d else np.full(len(wins), surf_id, dtype=np.int64)
             for i in range(len(wins)):
                 w = wins[i]
-                if w.shape[0] == 5:
-                    # Synthesize realistic steering channel if legacy 5-ch archive is loaded
-                    sim_gz = float(abs(np.random.normal(0.08, 0.05))) if (i % 4 != 0) else float(np.random.uniform(0.35, 1.35))
-                    w6 = np.vstack([w, np.full((1, WIN_LEN), sim_gz, dtype=np.float32)])
-                elif w.shape[0] == 6:
-                    w6 = w
-                else:
+                if w.shape != (NUM_CHANNELS, WIN_LEN) or not np.isfinite(w).all() or not 0 <= labels[i] < 5:
                     continue
+                w6 = w
                 abs_gz = float(np.mean(np.abs(w6[5])))
                 X_list.append(w6)
                 y_list.append(int(labels[i]))
@@ -317,6 +319,9 @@ def split_train_val_test(ds: WindowDatasetArrays, seed: int = 42) -> Tuple[np.nd
     # Strict anti-leakage assertion: zero run_id overlap across splits
     assert len(set(ds.run_ids[train_idx]) & set(ds.run_ids[val_idx])) == 0, "LEAKAGE: train & val share run_id!"
     assert len(set(ds.run_ids[train_idx]) & set(ds.run_ids[test_idx])) == 0, "LEAKAGE: train & test share run_id!"
+    assert not set(ds.run_ids[val_idx]) & set(ds.run_ids[test_idx]), "LEAKAGE: val & test share run_id!"
+    if min(len(train_idx), len(val_idx), len(test_idx)) == 0:
+        raise ValueError("Insufficient independent runs for train/validation/test")
     return train_idx, val_idx, test_idx, split_mode
 
 

@@ -63,7 +63,7 @@ def esp_dsp_biquad_hpf_coeffs(fc: float = 5.0, fs: float = 2000.0, Q: float = 0.
 
 
 def build_float32_windows_from_raw_imu(raw_accel_g: np.ndarray, raw_speed: np.ndarray,
-                                       raw_current: np.ndarray, raw_ts_us: np.ndarray):
+                                       raw_current: np.ndarray, raw_ts_us: np.ndarray, raw_gyro_rad_s: np.ndarray):
     """
     Runs the exact 5 Hz Butterworth high-pass filter on the continuous 2 kHz raw_accel_g stream
     and slices 256-sample windows with a 128-sample hop (trimming 1 second off both ends).
@@ -84,20 +84,24 @@ def build_float32_windows_from_raw_imu(raw_accel_g: np.ndarray, raw_speed: np.nd
     win_list, ts_list = [], []
     for start in range(trim, end_idx - 256 + 1, 128):
         stop = start + 256
-        spd_mean = float(np.mean(raw_speed[start:stop]))
-        cur_mean = float(np.mean(raw_current[start:stop]))
+        if np.any(np.diff(raw_ts_us[start:stop]) != 500):
+            continue
+        spd_mean = float(abs(raw_speed[stop - 1]))
+        cur_mean = float(raw_current[stop - 1])
+        yaw_mean = float(np.mean(np.abs(raw_gyro_rad_s[stop-128:stop, 2])))
         w_f32 = np.vstack([
             hp_accel[start:stop, 0],
             hp_accel[start:stop, 1],
             hp_accel[start:stop, 2],
             np.full(256, spd_mean, dtype=np.float32),
             np.full(256, cur_mean, dtype=np.float32),
+            np.full(256, yaw_mean, dtype=np.float32),
         ])
         win_list.append(w_f32)
         ts_list.append(raw_ts_us[stop - 1])
 
     if not win_list:
-        return np.empty((0, 5, 256), dtype=np.float32), np.empty((0,), dtype=np.uint64)
+        return np.empty((0, 6, 256), dtype=np.float32), np.empty((0,), dtype=np.uint64)
     return np.stack(win_list, axis=0), np.array(ts_list, dtype=np.uint64)
 
 
@@ -179,12 +183,17 @@ def generate_synthetic_dataset(out_dir: str):
                         target_speed=np.float32(spd),
                         run_id=f"{loc}_{surf_name}_s{int(spd*100)}_r{rep}",
                         window_timestamps_us=win_ts,
+                        synthetic=np.bool_(True),
                         windows_float32=win_f32,
                     )
     print(f"[OK] Generated {run_idx} synthetic runs in '{out_dir}/'")
 
 
 def run_live_udp_logger(args):
+    if not args.arm:
+        raise SystemExit("Live logger requires explicit --arm; use the browser bridge for interactive driving.")
+    if not np.isfinite(args.speed) or not 0 <= args.speed <= 0.8 or not 0 < args.duration <= 3600:
+        raise SystemExit("Invalid speed or duration")
     os.makedirs(args.out_dir, exist_ok=True)
     surf_id = SURFACE_MAP[args.surface.lower()]
 
@@ -195,6 +204,7 @@ def run_live_udp_logger(args):
 
     esp_addr = (args.esp_ip, args.port)
     raw_imu_ts, raw_accel_list, raw_gyro_list, raw_spd_list, raw_cur_list = [], [], [], [], []
+    raw_left, raw_right = [], []
     fw_win_ts_list, fw_win_i8_list = [], []
     pose_ts_list, pose_list = [], []
     tof_ts_list, tof_dist_list, tof_status_list, us100_list = [], [], [], []
@@ -213,6 +223,9 @@ def run_live_udp_logger(args):
     print(f"Target ESP32 : {args.esp_ip}:{args.port} | Surface={args.surface.upper()} | Speed={args.speed:.2f} m/s")
 
     try:
+        # One deliberate arm request at zero speed; do not automatically rearm.
+        sock.sendto(build_laptop_cmd(2, surf_id, 0, 0, clear_estop=0xA1), esp_addr)
+        time.sleep(0.1)
         while True:
             now = time.time()
             elapsed = now - start_time
@@ -257,12 +270,13 @@ def run_live_udp_logger(args):
                         raw_imu_ts.append(first_ts + k * dt_us)
                         raw_accel_list.append(samples_i16[k, :3].astype(np.float32) * accel_scale)
                         raw_gyro_list.append(samples_i16[k, 3:].astype(np.float32) * gyro_scale)
+                        raw_left.append(v_l); raw_right.append(v_r)
                         raw_spd_list.append(0.5 * (v_l + v_r))
                         raw_cur_list.append(cur_ema)
 
-                elif msg_type == MSG_WINDOW and len(payload) == 1288:
+                elif msg_type == MSG_WINDOW and len(payload) == 1544:
                     ts_us = struct.unpack_from("<Q", payload, 0)[0]
-                    arr_i8 = np.frombuffer(payload, dtype=np.int8, offset=8).reshape((5, 256)).copy()
+                    arr_i8 = np.frombuffer(payload, dtype=np.int8, offset=8).reshape((6, 256)).copy()
                     fw_win_ts_list.append(ts_us)
                     fw_win_i8_list.append(arr_i8)
 
@@ -313,7 +327,7 @@ def run_live_udp_logger(args):
     raw_ts_arr    = np.array(raw_imu_ts, dtype=np.uint64)
 
     win_f32, win_ts = build_float32_windows_from_raw_imu(
-        raw_accel_arr, raw_spd_arr, raw_cur_arr, raw_ts_arr
+        raw_accel_arr, raw_spd_arr, raw_cur_arr, raw_ts_arr, raw_gyro_arr
     )
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -330,12 +344,16 @@ def run_live_udp_logger(args):
         run_id=run_id,
         raw_imu_timestamps_us=raw_ts_arr,
         raw_accel_g=raw_accel_arr,
+        ax_g=raw_accel_arr[:, 0], ay_g=raw_accel_arr[:, 1], az_g=raw_accel_arr[:, 2],
+        gz_rad_s=raw_gyro_arr[:, 2], timestamp_us=raw_ts_arr,
+        v_left_m_s=np.asarray(raw_left, dtype=np.float32), v_right_m_s=np.asarray(raw_right, dtype=np.float32),
+        current_ema_a=raw_cur_arr, target_speed_m_s=np.float32(args.speed),
         raw_gyro_rad_s=raw_gyro_arr,
         raw_speed_m_s=raw_spd_arr,
         raw_current_ema_a=raw_cur_arr,
         window_timestamps_us=win_ts,
         windows_float32=win_f32,
-        firmware_windows_int8=np.stack(fw_win_i8_list, axis=0) if fw_win_i8_list else np.empty((0, 5, 256), dtype=np.int8),
+        firmware_windows_int8=np.stack(fw_win_i8_list, axis=0) if fw_win_i8_list else np.empty((0, 6, 256), dtype=np.int8),
         pose_timestamps_us=np.array(pose_ts_list, dtype=np.uint64),
         poses=np.array(pose_list, dtype=np.float32),
         tof_timestamps_us=np.array(tof_ts_list, dtype=np.uint64),
@@ -349,7 +367,8 @@ def run_live_udp_logger(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--surface", type=str, default="tile", choices=list(SURFACE_MAP.keys()))
-    parser.add_argument("--speed", type=float, default=0.30)
+    parser.add_argument("--speed", type=float, default=0.0)
+    parser.add_argument("--arm", action="store_true", help="Explicitly request arm; nonzero --speed commands motion")
     parser.add_argument("--location", type=str, default="locA")
     parser.add_argument("--duration", type=float, default=120.0)
     parser.add_argument("--esp-ip", type=str, default="192.168.4.1")

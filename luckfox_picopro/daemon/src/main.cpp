@@ -3,6 +3,8 @@
 #include <cmath>
 #include <csignal>
 #include <cstdio>
+#include <cerrno>
+#include <poll.h>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
@@ -131,13 +133,26 @@ static void send_class_packet(int uart_fd, uint16_t& tx_seq, const Classificatio
     uint8_t encoded[64];
     size_t enc_len = CobsCodec::encodeWithDelimiter(raw, sizeof(raw), encoded, sizeof(encoded));
     if (enc_len > 0) {
-        ssize_t written = write(uart_fd, encoded, enc_len);
-        (void)written;
+        size_t offset = 0;
+        while (offset < enc_len) {
+            ssize_t written = write(uart_fd, encoded + offset, enc_len - offset);
+            if (written > 0) { offset += static_cast<size_t>(written); continue; }
+            if (written < 0 && errno == EINTR) continue;
+            if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                pollfd pfd{uart_fd, POLLOUT, 0};
+                if (poll(&pfd, 1, 10) > 0 && (pfd.revents & POLLOUT)) continue;
+            }
+            std::cerr << "[UART] CLASS transmission failed\n";
+            // Delimit partial frame if possible; next receiver frame recovers.
+            const uint8_t delimiter = 0;
+            (void)write(uart_fd, &delimiter, 1);
+            break;
+        }
     }
 }
 
 static void run_self_test(NpuEngine& npu, TerrainMapper& mapper, const std::string& out_dir) {
-    std::cout << "[SELF-TEST] Simulating 4m square loop with 15% ramp & 3.5cm step...\n";
+    std::cout << "[SELF-TEST] Simulating straight 1.6m traversal with a ramp...\n";
     float total_infer_ms = 0.0f;
     int infer_count = 0;
 
@@ -215,6 +230,12 @@ int main(int argc, char** argv) {
         if (arg == "--self-test")                 self_test  = true;
     }
 
+#if !ENABLE_RKNPU2
+    if (!self_test) {
+        std::cerr << "[FATAL] Host mock is synthetic; use --self-test, not live hardware.\n";
+        return 1;
+    }
+#endif
     const bool saving_to_sdcard = (out_dir.find("/mnt/sdcard") != std::string::npos);
     std::cout << "[STORAGE] Output Dir: " << out_dir
               << (saving_to_sdcard ? " (microSD Card - 5s snapshots enabled)\n"
@@ -234,7 +255,8 @@ int main(int argc, char** argv) {
 
     int uart_fd = open_uart_921600(uart_dev.c_str());
     if (uart_fd < 0) {
-        std::cerr << "[WARN] Could not open " << uart_dev << "\n";
+        std::cerr << "[FATAL] Could not open " << uart_dev << "\n";
+        return 1;
     } else {
         std::cout << "[UART] Listening on " << uart_dev << " @ 921600 baud (COBS + CRC16)\n";
     }
@@ -406,6 +428,7 @@ int main(int argc, char** argv) {
 
     uint8_t rx_frame[1800];
     size_t  rx_len = 0;
+    bool discard_rx = false;
     uint8_t read_chunk[512];
 
     
@@ -416,7 +439,7 @@ int main(int argc, char** argv) {
             for (ssize_t i = 0; i < n; ++i) {
                 uint8_t b = read_chunk[i];
                 if (b == 0x00) {
-                    if (rx_len >= 5) {
+                    if (!discard_rx && rx_len >= 5) {
                         uint8_t decoded[1700];
                         size_t dec_len = CobsCodec::decode(rx_frame, rx_len, decoded, sizeof(decoded)); 
 
@@ -465,11 +488,14 @@ int main(int argc, char** argv) {
                         }
                     }
                     rx_len = 0;
+                    discard_rx = false;
                 } else {
+                    if (discard_rx) continue;
                     if (rx_len < sizeof(rx_frame)) {
                         rx_frame[rx_len++] = b;
                     } else {
                         rx_len = 0;
+                        discard_rx = true;
                         crc_drops++;
                     }
                 }
@@ -483,9 +509,8 @@ int main(int argc, char** argv) {
     if (uart_fd >= 0) close(uart_fd);
     if (udp_sock >= 0) close(udp_sock);
 
-    mapper.exportPlyAndCsv(out_dir + "/neuma_map_raw", false);
-    mapper.applyReturnToStartCorrection(0.0f, 0.0f, 0.0f);
-    mapper.exportPlyAndCsv(out_dir + "/neuma_map_corrected", true);
+    // An arbitrary shutdown is not evidence of a closed loop. Preserve raw map.
+    const bool exported = mapper.exportPlyAndCsv(out_dir + "/neuma_map_raw", false);
     sync();
-    return 0;
+    return exported ? 0 : 1;
 }

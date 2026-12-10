@@ -3,6 +3,8 @@
 #include <cstdint>
 #include "esp_spiffs.h"
 #include "esp_log.h"
+#include "robot_config.hpp"
+#include <cmath>
 
 namespace robot {
 
@@ -12,8 +14,8 @@ struct CalibrationData {
     uint32_t magic{kCalibSchemaMagic};
     float    gyro_bias_rad_s[3]{0.0f, 0.0f, 0.0f};
     float    mag_offset_ut[3]{0.0f, 0.0f, 0.0f};
-    float    wheel_diameter_m{0.0480f}; // 48 mm MG310 tires
-    float    track_width_m{0.1450f};    // 4W2D trolley track width
+    float    wheel_diameter_m{cfg::kWheelDiameterM}; // 48 mm MG310 tires
+    float    track_width_m{cfg::kTrackWidthM};    // 4W2D trolley track width
 };
 
 class StorageManager {
@@ -46,6 +48,11 @@ public:
         if (read != 1 || tmp.magic != kCalibSchemaMagic) {
             return false; // Reject stale 65 mm calibration blob; use fresh 48 mm defaults
         }
+        for (float v : tmp.gyro_bias_rad_s) if (!std::isfinite(v)) return false;
+        for (float v : tmp.mag_offset_ut) if (!std::isfinite(v)) return false;
+        // Source configuration is authoritative after rebuilding/reflashing.
+        tmp.wheel_diameter_m = cfg::kWheelDiameterM;
+        tmp.track_width_m = cfg::kTrackWidthM;
         data = tmp;
         return true;
     }

@@ -30,6 +30,7 @@ extern "C" {
 #include "pose_estimator.hpp"
 #include "luckfox_link.hpp"
 #include "wifi_udp_telemetry.hpp"
+#include "motion_safety.hpp"
 
 using namespace robot;
 
@@ -76,12 +77,15 @@ static DriveTelemetry g_latest_drive_telem{};
 
 // Atomic Cross-Core State & Sensor Diagnostics
 static std::atomic<bool>     g_mode_live_mapping{false};
-static std::atomic<uint8_t>  g_run_state{static_cast<uint8_t>(RunState::RUNNING)};
+static std::atomic<uint8_t>  g_run_state{static_cast<uint8_t>(RunState::STOPPED)};
+struct TimedCommand { LaptopCmdPacket packet; uint64_t received_us; };
+static QueueHandle_t g_command_queue = nullptr;
+static std::atomic<bool> g_calibration_ready{false};
+static std::atomic<float> g_target_left{0}, g_target_right{0};
 static std::atomic<bool>     g_hw_estop_latched{false};
 static std::atomic<bool>     g_low_batt_latched{false};
+static std::atomic<uint64_t> g_battery_last_valid_us{0};
 static std::atomic<uint8_t>  g_surface_id{0};
-static std::atomic<uint64_t> g_last_cmd_rx_us{0};
-static std::atomic<bool>     g_has_received_laptop_cmd{false};
 
 static std::atomic<float>    g_latest_v_left{0.0f};
 static std::atomic<float>    g_latest_v_right{0.0f};
@@ -115,14 +119,12 @@ static float    g_last_avg_gx = 0.0f, g_last_avg_gy = 0.0f, g_last_avg_gz = 0.0f
 
 // Boot self-test flags
 static bool g_boot_imu_ok   = false;
-static bool g_boot_tof_ok   = false;
+static std::atomic<bool> g_boot_tof_ok{false};
 static bool g_boot_mag_ok   = false;
 static bool g_boot_us100_ok = false;
 
 static int64_t  g_mode_btn_last_edge_us  = 0;
 static int      g_mode_btn_last_level    = 1;
-static int64_t  g_estop_btn_last_edge_us = 0;
-static int      g_estop_btn_last_level   = 1;
 static uint32_t g_led_tick = 0;
 
 static void button_and_led_timer_cb(void* arg) {
@@ -138,19 +140,6 @@ static void button_and_led_timer_cb(void* arg) {
         if (mode_pin == 0) {
             bool next_mode = !g_mode_live_mapping.load(std::memory_order_relaxed);
             g_mode_live_mapping.store(next_mode, std::memory_order_relaxed);
-        }
-    }
-
-    int estop_pin = gpio_get_level(cfg::kPinEstopButton);
-    if (estop_pin != g_estop_btn_last_level && (now_us - g_estop_btn_last_edge_us) > 50000) {
-        g_estop_btn_last_level   = estop_pin;
-        g_estop_btn_last_edge_us = now_us;
-        if (estop_pin == 0) {
-            bool latched = !g_hw_estop_latched.load(std::memory_order_relaxed);
-            g_hw_estop_latched.store(latched, std::memory_order_relaxed);
-            g_run_state.store(latched ? static_cast<uint8_t>(RunState::STOPPED)
-                                      : static_cast<uint8_t>(RunState::RUNNING),
-                              std::memory_order_relaxed);
         }
     }
 
@@ -205,6 +194,7 @@ static void dsp_task(void* arg) {
     }
 
     g_dsp.init();
+    g_calibration_ready.store(cal_samples > 100 || !cfg::kEnableImu);
     size_t hop_idx = 0;
     size_t raw_idx = 0;
     constexpr float kInvAccelScale = 32768.0f / 16.0f;
@@ -295,6 +285,8 @@ static void control_and_pose_task(void* arg) {
     uint64_t prev_ctrl_us = static_cast<uint64_t>(esp_timer_get_time());
     uint64_t prev_pose_us = prev_ctrl_us;
     uint32_t tick_count   = 0;
+    MotionSafety safety;
+    safety.sampleButton(gpio_get_level(cfg::kPinEstopButton) == 0, prev_ctrl_us);
 
     while (true) {
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(5)); // 200 Hz
@@ -303,17 +295,29 @@ static void control_and_pose_task(void* arg) {
         prev_ctrl_us = now_us;
         tick_count++;
 
-        const bool estop = g_hw_estop_latched.load(std::memory_order_relaxed) ||
-                           g_low_batt_latched.load(std::memory_order_relaxed);
-        const bool is_running = (g_run_state.load(std::memory_order_relaxed) == static_cast<uint8_t>(RunState::RUNNING));
-        const bool cmd_timed_out = g_has_received_laptop_cmd.load(std::memory_order_relaxed) &&
-                                   ((now_us - g_last_cmd_rx_us.load(std::memory_order_relaxed)) > cfg::kCmdWatchdogTimeoutUs);
-
-        if (cmd_timed_out) {
-            g_drive.setSideSpeedTargets(0.0f, 0.0f);
+        const bool pressed = gpio_get_level(cfg::kPinEstopButton) == 0;
+        const bool reset = safety.sampleButton(pressed, now_us);
+        if (pressed || reset || safety.physicalLatched()) xQueueReset(g_command_queue);
+        const uint64_t battery_ts = g_battery_last_valid_us.load();
+        const bool battery_unavailable = !cfg::kBenchTestNoMotors &&
+            (!battery_ts || g_latest_battery_v.load() < cfg::kBatteryLowCutoffVolts ||
+             (now_us >= battery_ts && now_us - battery_ts > 500000));
+        const bool inhibit = pressed || reset || battery_unavailable ||
+                             g_low_batt_latched.load() || !g_calibration_ready.load();
+        safety.tick(now_us, cfg::kCmdWatchdogTimeoutUs, inhibit);
+        TimedCommand incoming{};
+        if (xQueueReceive(g_command_queue, &incoming, 0) == pdTRUE &&
+            static_cast<uint64_t>(esp_timer_get_time()) - incoming.received_us <= cfg::kCmdWatchdogTimeoutUs) {
+            const auto& cmd = incoming.packet;
+            safety.command(incoming.received_us, cmd.logging_state,
+                           cmd.target_v_left, cmd.target_v_right, cmd.clear_estop, inhibit);
         }
-
-        const bool motors_enabled = (!estop && is_running);
+        g_hw_estop_latched.store(safety.physicalLatched());
+        g_run_state.store(safety.state());
+        g_drive.setSideSpeedTargets(safety.left(), safety.right());
+        g_target_left.store(safety.left());
+        g_target_right.store(safety.right());
+        const bool motors_enabled = safety.enabled() && !cfg::kBenchTestNoMotors;
         DriveTelemetry telem{};
         g_drive.updatePid(dt_ctrl_s, motors_enabled, telem);
 
@@ -400,6 +404,7 @@ static void i2c_housekeeping_task(void* arg) {
             }
 
             if (ok_reads > 0) {
+                if (std::isfinite(best_v) && best_v > 2.0f) g_battery_last_valid_us.store(static_cast<uint64_t>(esp_timer_get_time()));
                 current_ema = cfg::kCurrentEmaAlpha * total_i + (1.0f - cfg::kCurrentEmaAlpha) * current_ema;
                 g_latest_current_ema_a.store(current_ema, std::memory_order_relaxed);
 
@@ -408,9 +413,9 @@ static void i2c_housekeeping_task(void* arg) {
 
                 if (!cfg::kBenchTestNoMotors && best_v > 2.0f) {
                     if (batt_v_ema < cfg::kBatteryLowCutoffVolts) {
-                        if (++low_batt_consec >= 25) {
+                        if (++low_batt_consec == 25) {
                             g_low_batt_latched.store(true, std::memory_order_relaxed);
-                            g_drive.coastStop();
+
                             ESP_LOGE(TAG, "LOW BATTERY CUTOFF (%.2fV < %.2fV for 1s)! Motors halted.",
                                      batt_v_ema, cfg::kBatteryLowCutoffVolts);
                         }
@@ -490,10 +495,10 @@ static void tof_task(void* arg) {
             if (spi_bus_add_device(cfg::kTofSpiHost, &devcfg, &tof_dev->platform.spi_handle) == ESP_OK) {
                 uint8_t is_alive = 0;
                 if (vl53l8cx_is_alive(tof_dev, &is_alive) == VL53L8CX_STATUS_OK && is_alive) {
-                    if (vl53l8cx_init(tof_dev) == VL53L8CX_STATUS_OK) {
-                        vl53l8cx_set_resolution(tof_dev, VL53L8CX_RESOLUTION_8X8);
-                        vl53l8cx_set_ranging_frequency_hz(tof_dev, 15);
-                        vl53l8cx_start_ranging(tof_dev);
+                    if (vl53l8cx_init(tof_dev) == VL53L8CX_STATUS_OK &&
+                        vl53l8cx_set_resolution(tof_dev, VL53L8CX_RESOLUTION_8X8) == VL53L8CX_STATUS_OK &&
+                        vl53l8cx_set_ranging_frequency_hz(tof_dev, 15) == VL53L8CX_STATUS_OK &&
+                        vl53l8cx_start_ranging(tof_dev) == VL53L8CX_STATUS_OK) {
                         tof_ready     = true;
                         g_boot_tof_ok = true;
                         ESP_LOGI(TAG, "VL53L8CX 8x8 ToF initialized on SPI3_HOST @ 15 Hz");
@@ -515,7 +520,8 @@ static void tof_task(void* arg) {
                         s_tof_pkt.dist_mm[i] = static_cast<uint16_t>(tof_results->distance_mm[i]);
                         s_tof_pkt.status[i]  = tof_results->target_status[i];
                     }
-                    s_tof_pkt.us100_mm     = g_latest_us100_mm.load(std::memory_order_relaxed);
+                    const uint64_t us_ts = g_latest_us100_ts_us.load();
+                    s_tof_pkt.us100_mm = us_ts && frame_ts_us >= us_ts && frame_ts_us - us_ts < 500000 ? g_latest_us100_mm.load() : 0;
                     s_tof_pkt.us100_temp_c = g_latest_us100_temp_c.load(std::memory_order_relaxed);
 
                     if (uxQueueSpacesAvailable(g_tof_queue) == 0) {
@@ -545,12 +551,8 @@ static void comms_and_telemetry_task(void* arg) {
                           !g_hw_estop_latched.load(std::memory_order_relaxed);
 
         if (g_udp.pollLaptopCommand(cmd)) {
-            g_last_cmd_rx_us.store(static_cast<uint64_t>(esp_timer_get_time()), std::memory_order_relaxed);
-            g_has_received_laptop_cmd.store(true, std::memory_order_relaxed);
-
-            if (cmd.clear_estop == 0x5A) {
-                g_hw_estop_latched.store(false, std::memory_order_relaxed);
-            }
+            TimedCommand incoming{cmd, static_cast<uint64_t>(esp_timer_get_time())};
+            xQueueOverwrite(g_command_queue, &incoming);
             if (!cfg::kModePinIsLatchingSwitch && (cmd.mode_cmd == 0 || cmd.mode_cmd == 1)) {
                 live_mode = (cmd.mode_cmd == 1);
                 g_mode_live_mapping.store(live_mode, std::memory_order_relaxed);
@@ -559,12 +561,7 @@ static void comms_and_telemetry_task(void* arg) {
                 g_surface_id.store(cmd.surface_id, std::memory_order_relaxed);
                 surf_id = cmd.surface_id;
             }
-            if (!g_hw_estop_latched.load(std::memory_order_relaxed) && cmd.logging_state <= 2) {
-                g_run_state.store(cmd.logging_state, std::memory_order_relaxed);
-                run_st     = cmd.logging_state;
-                is_running = (run_st == static_cast<uint8_t>(RunState::RUNNING));
-            }
-            g_drive.setSideSpeedTargets(cmd.target_v_left, cmd.target_v_right);
+
         }
 
         while (xQueueReceive(g_imu_raw_queue, &s_comms_raw, 0) == pdTRUE) {
@@ -627,14 +624,16 @@ static void comms_and_telemetry_task(void* arg) {
             }
             s_comms_diag.current_ema_amps   = cur_ema;
             s_comms_diag.power_watts        = batt_v * cur_ema;
-            s_comms_diag.v_target_left_m_s  = g_drive.targetLeftSpeed();
-            s_comms_diag.v_target_right_m_s = g_drive.targetRightSpeed();
+            s_comms_diag.v_target_left_m_s  = g_target_left.load();
+            s_comms_diag.v_target_right_m_s = g_target_right.load();
+            portENTER_CRITICAL(&g_imu_accum_mux);
             s_comms_diag.ax_raw_g           = g_last_avg_ax;
             s_comms_diag.ay_raw_g           = g_last_avg_ay;
             s_comms_diag.az_raw_g           = g_last_avg_az;
             s_comms_diag.gx_rad_s           = g_last_avg_gx;
             s_comms_diag.gy_rad_s           = g_last_avg_gy;
             s_comms_diag.gz_rad_s           = g_last_avg_gz;
+            portEXIT_CRITICAL(&g_imu_accum_mux);
             s_comms_diag.imu_temp_c         = g_latest_imu_temp_c.load(std::memory_order_relaxed);
             s_comms_diag.accel_rms_g        = g_latest_accel_rms.load(std::memory_order_relaxed);
             s_comms_diag.mag_x_ut           = g_latest_mag_x.load(std::memory_order_relaxed);
@@ -718,6 +717,8 @@ extern "C" void app_main(void) {
     g_imu_raw_queue = xQueueCreate(8, sizeof(ImuRawBatchPayload));
     g_pose_queue    = xQueueCreate(8, sizeof(PosePayload));
     g_tof_queue     = xQueueCreate(4, sizeof(TofPayload));
+    g_command_queue = xQueueCreate(1, sizeof(TimedCommand));
+    ESP_ERROR_CHECK((g_window_queue && g_imu_raw_queue && g_pose_queue && g_tof_queue && g_command_queue) ? ESP_OK : ESP_ERR_NO_MEM);
 
     // Initialize Secondary I2C_NUM_1 Bus (GPIO 11/12 @ 400 kHz) for 2x/4x R002 INA226 & MMC5983MA
     bool any_i2c1_sensor = cfg::kEnableMagnetometer;
@@ -756,25 +757,25 @@ extern "C" void app_main(void) {
         }
     }
 
-    g_drive.init(g_calib.wheel_diameter_m);
+    ESP_ERROR_CHECK(g_drive.init(g_calib.wheel_diameter_m));
     g_pose_est.setTrackWidth(g_calib.track_width_m);
     g_link.init();
     g_udp.initSoftAp();
 
     TaskHandle_t imu_task_handle = nullptr;
-    xTaskCreatePinnedToCore(imu_task, "imu_task", 4096, nullptr, 24, &imu_task_handle, 1);
+    ESP_ERROR_CHECK(xTaskCreatePinnedToCore(imu_task, "imu_task", 4096, nullptr, 24, &imu_task_handle, 1) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
     if (cfg::kEnableImu) {
         g_boot_imu_ok = (g_imu.initDedicatedI2c(cfg::kImuI2cPort, cfg::kPinImuSda, cfg::kPinImuScl,
                                                 cfg::kImuI2cAddr, cfg::kImuI2cHz,
                                                 cfg::kPinImuInt1, imu_task_handle) == ESP_OK);
     }
 
-    xTaskCreatePinnedToCore(control_and_pose_task,    "ctrl_pose", 4096,  nullptr, 20, nullptr, 1);
-    xTaskCreatePinnedToCore(dsp_task,                 "dsp_task",  8192,  nullptr, 18, nullptr, 1);
-    xTaskCreatePinnedToCore(tof_task,                 "tof_task",  10240, nullptr, 10, nullptr, 0);
-    xTaskCreatePinnedToCore(i2c_housekeeping_task,    "i2c_hk",    4096,  nullptr,  8, nullptr, 0);
-    xTaskCreatePinnedToCore(us100_task,               "us100_tsk", 4096,  nullptr,  7, nullptr, 0);
-    xTaskCreatePinnedToCore(comms_and_telemetry_task, "comms_udp", 8192,  nullptr,  5, nullptr, 0);
+    ESP_ERROR_CHECK(xTaskCreatePinnedToCore(control_and_pose_task,    "ctrl_pose", 4096,  nullptr, 20, nullptr, 1) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(xTaskCreatePinnedToCore(dsp_task,                 "dsp_task",  8192,  nullptr, 18, nullptr, 1) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(xTaskCreatePinnedToCore(tof_task,                 "tof_task",  10240, nullptr, 10, nullptr, 0) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(xTaskCreatePinnedToCore(i2c_housekeeping_task,    "i2c_hk",    4096,  nullptr,  8, nullptr, 0) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(xTaskCreatePinnedToCore(us100_task,               "us100_tsk", 4096,  nullptr,  7, nullptr, 0) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(xTaskCreatePinnedToCore(comms_and_telemetry_task, "comms_udp", 8192,  nullptr,  5, nullptr, 0) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
 
     esp_timer_create_args_t btn_timer_args = {};
     btn_timer_args.callback = &button_and_led_timer_cb;
