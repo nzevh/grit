@@ -1,6 +1,6 @@
 # NEUMA Mission Control Desktop
 
-Godot project root: `luckfox_picopro/dashboard`. Milestone 2 brings the original web dashboard
+Godot project root: `luckfox_picopro/dashboard`. Milestone 3 extends the native terrain engine; Milestone 2 brings the original web dashboard
 layout into the native, monitoring-only digital twin. It is not yet a
 replacement for hardware command and recording features. The original HTML/JS/CSS and workers are unchanged under
 `web/`.
@@ -45,11 +45,17 @@ toggle the map panels; Space pauses the synthetic demo.
 
 ## Native C++ acceleration (optional)
 
-The app works without the extension. With it, chunk corner-height calculation
-uses C++20 on a background worker; GDScript performs scene construction
-and GPU uploads on the main thread. The fallback builds up to four dirty chunks
-per frame. High-detail meshes switch to simplified variants with distance;
-low quality hides procedural detail while preserving measured terrain.
+The app works without the extension. With it, C++20 generates indexed chunk
+mesh buffers, normals, analytical colors, class UV2, wire vertices, and packed
+MultiMesh detail/voxel transforms on a background worker. GDScript uploads
+finished buffers and swaps scene nodes on the main thread. Batches are bounded
+to eight chunks; the renderer uploads at most four per frame and stops after
+a soft 3.5 ms budget (one upload can exceed the budget). Updates arriving during
+a build remain dirty for a later batch. Mode/smoothing changes and resets
+invalidate older results. The GDScript fallback remains available.
+
+High-detail meshes switch to simplified variants with distance; low quality
+hides procedural detail while preserving measured terrain.
 
 Prerequisites: Python, SCons, Git and a C++20 compiler (GCC on Linux, MSVC
 developer tools on Windows). The build scripts fetch pinned godot-cpp
@@ -91,6 +97,12 @@ godot --headless --path . --editor --import --quit
 godot --headless --path . --script tests/smoke.gd
 g++ -std=c++20 -O2 -Inative/include native/test_grid.cpp -o /tmp/neuma-test
 /tmp/neuma-test
+g++ -std=c++20 -O2 -Inative/include native/test_mesh.cpp -o /tmp/neuma-mesh
+/tmp/neuma-mesh
+# Native extension must be built/activated for these:
+godot --headless --path . --script tests/mesh_pipeline.gd
+godot --headless --path . --script tests/benchmark.gd
+godot --headless --path . --script tests/benchmark.gd -- --fallback
 ```
 
 The smoke test covers invalid data, grid bounds, class changes, dirty chunks,
@@ -108,7 +120,9 @@ Decorative meshes are never exported as measurements.
 - `scripts/main.gd`: camera, rover, telemetry routing and exports.
 - `scripts/dashboard_ui.gd`: original web layout, native controls and telemetry.
 - `scripts/dashboard_plot.gd`: native diagnostic plot widgets.
-- `scripts/terrain_pbr.gdshader`: procedural class-dependent roughness and grain.
+- `scripts/terrain_pbr.gdshader`: world-aligned class PBR texture shader.
+- `scripts/terrain_materials.gd`: six deterministic repeatable albedo-detail, normal, and roughness layers.
+- `native/include/neuma_mesh.hpp`: standalone indexed geometry and detail-placement generator.
 - `scripts/terrain_grid.gd`: typed cell arrays and dirty tracking.
 - `scripts/terrain_renderer.gd`: 1 m chunks, continuous terrain and MultiMesh.
 - `scripts/terrain_assets.gd`: deterministic real triangle meshes for 5 classes.
@@ -138,6 +152,23 @@ and tile grout to the continuous height field. The material appearance is
 synthetic: sensors determine height and classification, not individual grass
 or stone locations. Detail is reduced or culled with distance.
 
+## Milestone 3: indexed C++ meshing and performance
+
+See [PERFORMANCE.md](PERFORMANCE.md) for the measured benchmark, geometry
+contract, thread ownership, memory limitations, and reproducible tests.
+On the tested Linux environment, the median full-grid headless scene build
+was 705 ms with the C++ indexed path versus 2,049 ms for the GDScript fallback
+(three runs each; ~2.9× faster). This is not a GPU or browser FPS comparison.
+The native terrain surface uses five vertices and twelve indices per observed
+cell, with four triangles meeting at the display-smoothed measured center.
+Independent cell vertices preserve class boundaries, while shared corner
+positions preserve height continuity.
+
+The realistic material library uses six deterministic 96×96 texture layers
+with mipmapped albedo modulation, normal, and roughness maps; no external
+assets or network access are needed. Normal maps and procedural detail are
+visual, not measurements. A graphical GPU/appearance run is still required.
+
 ## Remaining milestones
 
 - Verify pixel/layout parity and GPU performance on a real Windows/Linux display;
@@ -145,8 +176,8 @@ or stone locations. Detail is reduced or culled with distance.
 - Load real rover chassis GLB/glTF (runtime loader now present), animate wheels,
   and support OBJ/STL. PLY import currently reconstructs vertices as a grid,
   not arbitrary imported triangle topology.
-- Move complete chunk mesh buffer generation to C++ and benchmark with
-  hardware telemetry replay; currently only corner calculation runs natively.
+- Benchmark hardware telemetry replay and real GPU frame times; add more
+  sophisticated visibility/streaming if profiling shows a need.
 - Port NPZ recording and command service after watchdog, timeout, emergency-stop,
   and hardware-in-loop validation. The web dashboard remains the control interface.
 - Add firmware-level delta recovery and uncertainty fields.

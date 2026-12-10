@@ -255,7 +255,7 @@ func _process(dt: float) -> void:
 		return
 	inspector_timer=0
 	ui.refresh()
-	stats.text="%s / 160,000\n%.2f m² mapped\n%d FPS · %d dirty chunks" % [str(terrain.grid.mapped),terrain.grid.mapped*0.0025,Engine.get_frames_per_second(),terrain.grid.dirty.size()]
+	stats.text="%s / 160,000\n%.2f m² mapped\n%d FPS · %d queued chunks · %s" % [str(terrain.grid.mapped),terrain.grid.mapped*0.0025,Engine.get_frames_per_second(),terrain.pending_count(),"C++" if terrain.native_enabled else "GDScript"]
 	var lines: Array[String]=[]
 	for i in range(6):
 		lines.append("%s  %d" % [Grid.CLASS_NAMES[i],terrain.grid.class_counts[i]])

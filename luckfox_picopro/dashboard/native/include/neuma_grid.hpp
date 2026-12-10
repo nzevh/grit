@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <span>
 #include <optional>
+#include <cmath>
 
 namespace neuma {
 inline constexpr int dimension = 400;
@@ -28,7 +29,7 @@ inline std::optional<std::array<float, corners>> corner_heights(
             for (int cy = std::max(0, gy - 1); cy < std::min(dimension, gy + 1); ++cy)
                 for (int cx = std::max(0, gx - 1); cx < std::min(dimension, gx + 1); ++cx) {
                     const auto i = cy * dimension + cx;
-                    if (valid[i]) { sum += height[i]; ++n; }
+                    if (valid[i] && std::isfinite(height[i])) { sum += height[i]; ++n; }
                 }
             result[y * (chunk + 1) + x] = n ? static_cast<float>(sum / n) : 0.f;
         }

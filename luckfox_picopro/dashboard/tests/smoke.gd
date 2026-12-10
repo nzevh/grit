@@ -34,9 +34,9 @@ func run() -> void:
 		await create_timer(0.005).timeout
 		await process_frame
 	if not check(app.terrain.grid.mapped == 6400, "demo map cell count"): return
-	if not check(app.terrain.chunks.size() == 16 and app.terrain.grid.dirty.is_empty(), "demo chunks built"): return
+	if not check(app.terrain.chunks.size() == 16 and app.terrain.idle(), "demo chunks built"): return
 	if OS.get_cmdline_user_args().has("--require-native"):
-		if not check(ClassDB.class_exists("NeumaNativeMesher") and app.terrain.native_mesher != null, "native extension loaded"): return
+		if not check(ClassDB.class_exists("NeumaNativeMesher") and app.terrain.native_enabled, "native extension loaded"): return
 		var native_corners: PackedFloat32Array = app.terrain.native_mesher.call("corner_heights",grid.heights,grid.valid,0,0)
 		if not check(native_corners.size() == 441 and is_equal_approx(native_corners[440],2.5), "native corner calculation"): return
 	var instance_count := 0
@@ -70,7 +70,7 @@ func run() -> void:
 	var wire_count := 0
 	for chunk in app.terrain.chunks.values():
 		for child in chunk.get_children():
-			if child is MeshInstance3D and child.mesh is ImmediateMesh: wire_count += 1
+			if child is MeshInstance3D and (child.mesh is ImmediateMesh or (child.mesh is ArrayMesh and child.mesh.surface_get_primitive_type(0)==Mesh.PRIMITIVE_LINES)): wire_count += 1
 	if not check(wire_count == 16, "wire view"): return
 	app.terrain.set_view(0)
 	app.terrain.reset()

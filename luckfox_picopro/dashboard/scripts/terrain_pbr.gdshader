@@ -2,33 +2,27 @@ shader_type spatial;
 render_mode cull_disabled;
 varying vec3 world_position;
 varying float surface_class;
-uniform sampler2D grain : repeat_enable, filter_linear_mipmap;
+uniform sampler2DArray albedo_layers : repeat_enable, filter_linear_mipmap;
+uniform sampler2DArray normal_layers : repeat_enable, filter_linear_mipmap;
+uniform sampler2DArray roughness_layers : repeat_enable, filter_linear_mipmap;
 void vertex() {
 	world_position = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	surface_class = UV2.x;
 }
 void fragment() {
-	vec2 p = world_position.xz;
-	float coarse = texture(grain, p*12.0).r;
-	float fine = texture(grain, p*75.0).r;
-	float detail = 0.78 + coarse*0.25 + fine*0.2;
-	float rough = 0.88;
-	if (surface_class < 0.5) {
-		vec2 tile = abs(fract(p/0.25)-0.5);
-		float grout = smoothstep(0.475,0.495,max(tile.x,tile.y));
-		detail = mix(detail,0.52,grout);
-		rough = mix(0.34,0.94,grout);
-	} else if (surface_class < 1.5) {
-		detail = 0.52 + fine*0.65;
-	} else if (surface_class < 2.5) {
-		detail = 0.65 + coarse*0.55;
-	} else if (surface_class < 3.5) {
-		detail = 0.55 + coarse*0.65;
-	}
-	ALBEDO = COLOR.rgb * detail;
-	ROUGHNESS = rough;
+	float layer = clamp(floor(surface_class+0.5),0.0,5.0);
+	float scale = layer < 0.5 ? 4.0 : (layer < 1.5 ? 18.0 : 10.0);
+	vec3 uv = vec3(world_position.xz*scale,layer);
+	ALBEDO = COLOR.rgb * texture(albedo_layers,uv).rgb;
+	ROUGHNESS = texture(roughness_layers,uv).r;
 	METALLIC = 0.0;
-	// Small-scale procedural relief is shading only, not measured elevation.
-	vec2 slope = vec2(dFdx(fine),dFdy(fine));
-	NORMAL = normalize(NORMAL + vec3(-slope.x, -slope.y, 0.0)*0.18);
+	// Construct a view-space frame from world X and Z projected onto the
+	// measured surface. Normal detail is independent of screen resolution.
+	vec3 n = normalize(NORMAL);
+	vec3 world_x = mat3(VIEW_MATRIX)*vec3(1.0,0.0,0.0);
+	vec3 world_z = mat3(VIEW_MATRIX)*vec3(0.0,0.0,1.0);
+	vec3 t = world_x-n*dot(world_x,n);
+	vec3 b = world_z-n*dot(world_z,n);
+	vec3 map_n = texture(normal_layers,uv).xyz*2.0-1.0;
+	NORMAL = normalize(n*max(map_n.z,0.1)+t*map_n.x+b*map_n.y);
 }
