@@ -109,6 +109,9 @@ public:
             out_cmd.clear_estop   = (len >= 13) ? raw[12] : 0x00;
             if (out_cmd.logging_state > 2 || out_cmd.surface_id > 5 ||
                 (out_cmd.mode_cmd != 0 && out_cmd.mode_cmd != 1 && out_cmd.mode_cmd != 0xFF) ||
+                (out_cmd.clear_estop != 0 && out_cmd.clear_estop != 0xA1) ||
+                (out_cmd.clear_estop == 0xA1 && (out_cmd.logging_state != 2 ||
+                    out_cmd.target_v_left != 0.0f || out_cmd.target_v_right != 0.0f)) ||
                 !std::isfinite(out_cmd.target_v_left) || !std::isfinite(out_cmd.target_v_right) ||
                 std::fabs(out_cmd.target_v_left) > cfg::kMaxWheelSpeedMps ||
                 std::fabs(out_cmd.target_v_right) > cfg::kMaxWheelSpeedMps) return false;

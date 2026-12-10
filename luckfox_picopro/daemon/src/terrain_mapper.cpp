@@ -3,6 +3,7 @@
 #include <iomanip>
 #include <algorithm>
 #include <iostream>
+#include <cstdio>
 
 namespace neuma {
 
@@ -302,6 +303,7 @@ void TerrainMapper::detectStepsAndObstacles(std::vector<GridCell>& grid) const {
         for (int x = 1; x < kGridDim - 1; ++x) {
             GridCell& c = grid[y * kGridDim + x];
             if (std::isnan(c.height_m)) continue;
+            if (!(c.flags & kFlagUs100Hit)) c.flags &= ~kFlagObstacle;
 
             for (int k = 0; k < 8; ++k) {
                 const GridCell& nb = grid[(y + dy[k]) * kGridDim + (x + dx[k])];
@@ -372,7 +374,14 @@ bool TerrainMapper::exportPlyAndCsv(const std::string& base_path, bool use_corre
         snapshot = use_corrected ? corrected_grid_ : raw_grid_;
     }
 
-    std::ofstream csv(base_path + ".csv");
+    // Never truncate the last successful snapshot while building a new one.
+    const std::string csv_tmp = base_path + ".csv.tmp";
+    const std::string ply_tmp = base_path + ".ply.tmp";
+    struct TmpCleanup {
+        const std::string& csv; const std::string& ply;
+        ~TmpCleanup() { std::remove(csv.c_str()); std::remove(ply.c_str()); }
+    } cleanup{csv_tmp, ply_tmp};
+    std::ofstream csv(csv_tmp);
     if (!csv.is_open()) return false;
     csv << "grid_x,grid_y,world_x_m,world_y_m,height_m,variance_m2,roughness_g,class_id,confidence_pct,visited,low_conf,obstacle,us100_hit\n";
 
@@ -434,7 +443,7 @@ bool TerrainMapper::exportPlyAndCsv(const std::string& base_path, bool use_corre
         }
     }
 
-    std::ofstream ply(base_path + ".ply");
+    std::ofstream ply(ply_tmp);
     if (!ply.is_open()) return false;
 
     ply << "ply\n"
@@ -467,6 +476,13 @@ bool TerrainMapper::exportPlyAndCsv(const std::string& base_path, bool use_corre
         return false;
     }
 
+    // Each rename is atomic on the same filesystem; the two files are not
+    // transactional as a pair.
+    if (std::rename(csv_tmp.c_str(), (base_path + ".csv").c_str()) != 0 ||
+        std::rename(ply_tmp.c_str(), (base_path + ".ply").c_str()) != 0) {
+        std::cerr << "[EXPORT] Could not publish map snapshot\n";
+        return false;
+    }
     std::cout << "[EXPORT] Wrote " << vertices.size() << " vertices (" << faces.size()
               << " faces) to " << base_path << ".ply and .csv\n";
     return true;

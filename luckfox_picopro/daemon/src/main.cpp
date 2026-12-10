@@ -269,7 +269,12 @@ int main(int argc, char** argv) {
     sockaddr_in dest_addr{};
     dest_addr.sin_family = AF_INET;
     dest_addr.sin_port   = htons(laptop_port);
-    inet_aton(laptop_ip.c_str(), &dest_addr.sin_addr);
+    if (udp_sock < 0 || inet_aton(laptop_ip.c_str(), &dest_addr.sin_addr) == 0) {
+        std::cerr << "[FATAL] Invalid UDP socket or laptop IPv4 address\n";
+        if (udp_sock >= 0) close(udp_sock);
+        close(uart_fd);
+        return 1;
+    }
 
     std::mutex win_mutex;
     std::condition_variable win_cv;
@@ -286,6 +291,7 @@ int main(int argc, char** argv) {
     };
 
     uint16_t tx_seq = 0;
+    std::atomic<uint32_t> window_queue_drops{0}, udp_send_drops{0};
     std::atomic<uint32_t> crc_drops{0}, rx_windows{0}, rx_poses{0}, rx_tofs{0}, rx_diags{0};
 
     // Thread 2: NPU Inference Worker (SCHED_FIFO Priority 75)
@@ -408,6 +414,8 @@ int main(int argc, char** argv) {
                    << "\"sram_b\":" << diag_copy.free_sram_bytes << ","
                    << "\"psram_b\":" << diag_copy.free_psram_bytes << ","
                    << "\"dirty_drops\":" << mapper.dirtyDrops() << ","
+                   << "\"window_queue_drops\":" << window_queue_drops.load() << ","
+                   << "\"udp_send_drops\":" << udp_send_drops.load() << ","
                    << "\"cells\":[";
                 for (size_t i = 0; i < deltas.size(); ++i) {
                     if (i > 0) ss << ",";
@@ -421,8 +429,10 @@ int main(int argc, char** argv) {
                 }
                 ss << "]}";
                 std::string json_str = ss.str();
-                sendto(udp_sock, json_str.data(), json_str.size(), MSG_DONTWAIT,
-                       reinterpret_cast<const sockaddr*>(&dest_addr), sizeof(dest_addr));
+                if (sendto(udp_sock, json_str.data(), json_str.size(), MSG_DONTWAIT,
+                       reinterpret_cast<const sockaddr*>(&dest_addr), sizeof(dest_addr)) != static_cast<ssize_t>(json_str.size())) {
+                    ++udp_send_drops;
+                }
             }
 
             auto now = std::chrono::steady_clock::now();
@@ -454,6 +464,11 @@ int main(int argc, char** argv) {
     while (g_running.load()) {
         if (uart_fd >= 0) {
             ssize_t n = read(uart_fd, read_chunk, sizeof(read_chunk));
+            if (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+                std::cerr << "[UART] Read failure; shutting down to preserve map\n";
+                g_running.store(false);
+                break;
+            }
             for (ssize_t i = 0; i < n; ++i) {
                 uint8_t b = read_chunk[i];
                 if (b == 0x00) {
@@ -474,7 +489,7 @@ int main(int argc, char** argv) {
                                     std::memcpy(&w, pl, sizeof(w));
                                     {
                                         std::lock_guard<std::mutex> lk(win_mutex);
-                                        if (win_queue.size() >= 4) win_queue.pop();
+                                        if (win_queue.size() >= 4) { win_queue.pop(); ++window_queue_drops; }
                                         win_queue.push(w);
                                     }
                                     win_cv.notify_one();

@@ -174,7 +174,7 @@ code {
 
   display: grid;
 
-  grid-template-rows: var(--topbar-h) var(--kpi-h) 1fr;
+  grid-template-rows: var(--topbar-h) var(--kpi-h) auto minmax(0, 1fr);
 
   height: 100vh; height: 100dvh;
 
@@ -1330,7 +1330,7 @@ code {
 }
 @media (max-width: 1280px) {
   .kpi-strip { grid-template-columns: repeat(4, minmax(0, 1fr)); padding: 8px 16px; gap: 6px 0; }
-  .app-shell { grid-template-rows: var(--topbar-h) auto 1fr; }
+  .app-shell { grid-template-rows: var(--topbar-h) auto auto minmax(0, 1fr); }
   .map-layout { grid-template-columns: 255px 1fr 265px; }
   .control-dock { grid-template-columns: minmax(195px, 0.85fr) minmax(0, 1.8fr) minmax(235px, 0.95fr); }
   .bento-3x2, .bento-npu, .bento-eval { grid-template-columns: 1fr 1fr; }
@@ -1351,7 +1351,7 @@ code {
 
   .topbar { flex-wrap: wrap; height: auto; padding: 10px 14px; }
 
-  .app-shell { grid-template-rows: auto auto 1fr; }
+  .app-shell { grid-template-rows: auto auto auto minmax(0, 1fr); }
 
   .nav-tab kbd, .panel-toggles { display: none; }
 
@@ -1397,4 +1397,36 @@ code {
   .viewport-toolbar-top { align-items: flex-start; }
   .cam-controls { max-width: 48%; }
   .cam-controls .chip-btn { padding: 5px 8px; font-size: 10px; }
+}
+
+/* Mission safety strip: visible in every workspace, independent of map panels. */
+.mission-status {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 18px;
+  padding: 8px 16px; min-height: 48px; background: #111815;
+  border-bottom: 1px solid var(--line-2); flex-shrink: 0;
+}
+.mission-state { display: inline-flex; align-items: center; gap: 8px; padding: 6px 10px;
+  border: 1px solid currentColor; border-radius: 6px; font: 600 11px var(--font-mono); }
+.mission-state[data-tone="demo"] { color: #a4b4c2; }
+.mission-state[data-tone="safe"] { color: #86d9b0; }
+.mission-state[data-tone="armed"] { color: #f8cf76; }
+.mission-state[data-tone="pending"] { color: #e9ba65; }
+.mission-state[data-tone="danger"] { color: #ff8d90; }
+.mission-dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.mission-stat { display: grid; gap: 1px; min-width: 82px; }
+.mission-stat span { color: var(--text-2); font-size: 10px; text-transform: uppercase; letter-spacing: .06em; }
+.mission-stat strong { font: 500 12px var(--font-mono); }
+.mission-action { margin-left: auto; }
+.global-stop { background: #ad2931; border: 1px solid #fa838a; border-radius: 5px; color: white;
+  font-weight: 700; letter-spacing: .07em; padding: 8px 14px; flex-shrink: 0; }
+.global-stop:hover { background: #ca343d; }
+button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid #b9f2ce; outline-offset: 3px; }
+button:disabled { opacity: .42; cursor: not-allowed; }
+@media (max-width: 900px) {
+  .mission-status { padding: 7px 10px; gap: 6px 12px; }
+  .mission-stat { min-width: 72px; }
+  .mission-action { margin-left: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
 }

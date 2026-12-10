@@ -21,8 +21,10 @@ from pathlib import Path
 
 import numpy as np
 import websockets
+from websockets.exceptions import ConnectionClosed
 
-ESP32_IP     = "192.168.4.1"
+ESP32_IP     = os.environ.get("NEUMA_ESP32_IP", "192.168.4.1")
+LUCKFOX_IP   = os.environ.get("NEUMA_LUCKFOX_IP", "172.32.0.93")
 ESP32_PORT   = 9999
 LUCKFOX_PORT = 9998
 WS_HOST      = os.environ.get("NEUMA_WS_HOST", "127.0.0.1")
@@ -99,7 +101,7 @@ class SteeringAwareRecorder:
     def start(self, surface: str, surface_id: int, location: str, target_speed: float, duration_s: int):
         if not all(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", part) for part in (surface, location)):
             raise ValueError("Invalid recording path component")
-        if not 0 <= surface_id < 5 or not math.isfinite(target_speed) or not 0 <= target_speed <= 0.8 or not 1 <= duration_s <= 3600:
+        if not 0 <= surface_id < 5 or not math.isfinite(target_speed) or not 0 <= target_speed <= 0.8 or not 0 <= duration_s <= 3600:
             raise ValueError("Invalid recording parameters")
         if self.active:
             raise ValueError("Recording already active; save it first")
@@ -109,7 +111,8 @@ class SteeringAwareRecorder:
         self.surface_id   = surface_id
         self.location     = location
         self.target_speed = float(target_speed)
-        self.duration_s   = int(duration_s)
+        # A manual session still has a one-hour resource ceiling.
+        self.duration_s   = int(duration_s) or 3600
         self.t_start      = time.monotonic()
 
     def append_imu_batch(self, payload: bytes, cmd_vl: float, cmd_vr: float, run_state: int):
@@ -321,17 +324,40 @@ def open_udp(port):
     return sock
 
 
+# Each connection has its own bounded writer. Slow browser clients cannot
+# block UDP reads or delay delivery to the other clients.
+WS_OUTBOXES = {}
+
+async def ws_writer(ws, queue):
+    try:
+        while True:
+            msg = await queue.get()
+            await asyncio.wait_for(ws.send(msg), timeout=0.25)
+    except (asyncio.TimeoutError, OSError, ConnectionClosed):
+        if COMMAND_OWNER is ws:
+            disarm_commands()
+        CLIENTS.discard(ws)
+        await ws.close(code=1013, reason="Telemetry consumer too slow")
+
+
 async def broadcast(payload_dict: dict):
     if not CLIENTS:
         return
-    msg = json.dumps(payload_dict)
-    dead = set()
+    try:
+        msg = json.dumps(payload_dict, allow_nan=False)
+    except (ValueError, TypeError):
+        return
     for ws in list(CLIENTS):
+        queue = WS_OUTBOXES.get(ws)
+        if queue is None:
+            continue
         try:
-            await asyncio.wait_for(ws.send(msg), timeout=0.1)
-        except Exception:
-            dead.add(ws)
-    CLIENTS.difference_update(dead)
+            queue.put_nowait(msg)
+        except asyncio.QueueFull:
+            if COMMAND_OWNER is ws:
+                disarm_commands()
+            CLIENTS.discard(ws)
+            asyncio.create_task(ws.close(code=1013, reason="Telemetry backlog exceeded"))
 
 
 async def esp32_cmd_heartbeat_loop():
@@ -373,6 +399,9 @@ async def esp32_cmd_heartbeat_loop():
 async def udp_rx_loop():
     """Reads ESP32-S3 binary UDP (:9999) and Luckfox RNDIS JSON (:9998)."""
     last_rec_push = 0.0
+    last_seq = None
+    gap_count = 0
+    reordered_count = 0
     while True:
         # 1. Drain ESP32-S3 UDP packets
         for _ in range(32):
@@ -386,6 +415,16 @@ async def udp_rx_loop():
             if rx_crc != crc16_ccitt(data[:-2]):
                 continue
 
+            seq = struct.unpack_from("<H", data, 3)[0]
+            if last_seq is not None:
+                distance = (seq - last_seq) & 0xFFFF
+                if distance == 0 or distance >= 0x8000:
+                    reordered_count += 1
+                else:
+                    gap_count += distance - 1
+                    last_seq = seq
+            else:
+                last_seq = seq
             msg_type = data[1]
             payload  = data[5:-2]
 
@@ -401,10 +440,13 @@ async def udp_rx_loop():
                 await broadcast({"type": "esp32_tof", "dist_mm": list(vals[1:65]), "status": list(vals[65:129]), "us100_mm": vals[129], "us100_temp": vals[130]})
             elif msg_type == MSG_SYS_DIAG and len(payload) == 196:
                 v = STRUCT_SYS_DIAG.unpack(payload)
-                if not all(math.isfinite(x) for x in v) or not update_reported_state(v[0], v[2], time.monotonic()):
+                if LAST_DIAG_TS is not None and v[0] < LAST_DIAG_TS:
+                    last_seq = seq
+                if not all(math.isfinite(x) for x in v) or v[4] not in (2, 4) or not update_reported_state(v[0], v[2], time.monotonic()):
                     continue
                 await broadcast({
                     "type": "esp32_sys_diag", "timestamp_us": v[0], "arm_confirmed": ARM_CONFIRMED,
+                    "udp_missing_estimate": gap_count, "udp_reordered": reordered_count,
                     "mode2": v[1], "run_state": v[2], "surf_id": v[3], "num_wheels": v[4],
                     "batt_v": v[5], "ina_amps": list(v[6:10]), "cur_ema": v[10], "power_w": v[11],
                     "pcnt": list(v[12:16]), "v_wheels": list(v[16:20]),
@@ -419,8 +461,14 @@ async def udp_rx_loop():
         # 2. Drain Luckfox Pico Pro RNDIS JSON packets
         for _ in range(8):
             try:
-                raw, _ = lf_sock.recvfrom(8192)
-                await broadcast(json.loads(raw.decode("utf-8")))
+                raw, source = lf_sock.recvfrom(8192)
+                if source[0] != LUCKFOX_IP:
+                    continue
+                payload = json.loads(raw.decode("utf-8"))
+                if isinstance(payload, dict) and payload.get("type") == "neuma_dual_telemetry":
+                    cells = payload.get("cells", [])
+                    if isinstance(cells, list) and len(cells) <= 32:
+                        await broadcast(payload)
             except BlockingIOError:
                 break
             except Exception:
@@ -437,10 +485,15 @@ async def udp_rx_loop():
 
 async def ws_handler(websocket):
     global COMMAND_OWNER, LAST_COMMAND, ARM_REQUESTED
+    queue = asyncio.Queue(maxsize=32)
+    WS_OUTBOXES[websocket] = queue
     CLIENTS.add(websocket)
+    writer = asyncio.create_task(ws_writer(websocket, queue))
     print(f"[WS] Client connected ({len(CLIENTS)} active)")
     try:
         async for raw in websocket:
+            if websocket not in CLIENTS:
+                break
             try:
                 msg = json.loads(raw)
                 if not isinstance(msg, dict):
@@ -489,6 +542,9 @@ async def ws_handler(websocket):
             disarm_commands()
             COMMAND_OWNER = None
         CLIENTS.discard(websocket)
+        WS_OUTBOXES.pop(websocket, None)
+        writer.cancel()
+        await asyncio.gather(writer, return_exceptions=True)
         print(f"[WS] Client disconnected ({len(CLIENTS)} active)")
 
 
@@ -497,7 +553,7 @@ async def main():
     esp_sock, lf_sock = open_udp(ESP32_PORT), open_udp(LUCKFOX_PORT)
     print(f"[NEUMA BRIDGE] WS ws://{WS_HOST}:{WS_PORT} | ESP32 UDP :{ESP32_PORT} | Luckfox UDP :{LUCKFOX_PORT}")
     print(f"[NEUMA BRIDGE] Saving Mode 1 .npz datasets under: {DATASET_ROOT}")
-    async with websockets.serve(ws_handler, WS_HOST, WS_PORT):
+    async with websockets.serve(ws_handler, WS_HOST, WS_PORT, max_size=8192, max_queue=16):
         await asyncio.gather(esp32_cmd_heartbeat_loop(), udp_rx_loop())
 
 

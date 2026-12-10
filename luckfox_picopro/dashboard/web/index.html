@@ -68,6 +68,7 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="15" x2="21" y2="15"/></svg>
           </button>
         </div>
+        <button class="global-stop" id="globalStopBtn" title="Request software stop — physical E-stop remains independent">STOP</button>
         <button class="btn-ghost" id="clearMapBtn">Clear</button>
         <button class="btn-ghost" id="exportPlyBtn">Export mesh .PLY</button>
         <label class="btn-ghost" for="modelInput" title="Load rover model (.glb, .obj, .stl)">Rover model</label>
@@ -87,6 +88,16 @@
       <div class="kpi-item"><span class="kpi-label">4S LiHV</span><span class="kpi-value" id="kpi-batt">15.40 V (55%)</span></div>
       <div class="kpi-item"><span class="kpi-label">ToF + US-100</span><span class="kpi-value" id="kpi-range">ToF 64/64 &middot; 185 cm</span></div>
       <div class="kpi-item"><span class="kpi-label">5 cm Voxels</span><span class="kpi-value" id="kpi-voxels">0 / 40,000</span></div>
+    </section>
+
+    <section class="mission-status" aria-label="Mission status">
+      <div class="mission-state" data-tone="demo" id="missionSafety"><span class="mission-dot"></span><strong id="missionSafetyText">SIMULATION ONLY</strong></div>
+      <div class="mission-stat"><span>Requested</span><strong id="missionRequested">Stopped</strong></div>
+      <div class="mission-stat"><span>ESP32 reported</span><strong id="missionReported">Not connected</strong></div>
+      <div class="mission-stat"><span>Telemetry age</span><strong id="missionAge">—</strong></div>
+      <div class="mission-stat"><span>UDP gaps / reorder</span><strong id="missionUdp">—</strong></div>
+      <div class="mission-stat"><span>Map coverage</span><strong id="missionCoverage">0 m²</strong></div>
+      <button class="btn-ghost mission-action" id="missionDiagnostics">Diagnostics</button>
     </section>
 
     <!-- ============ MAIN ============ -->
@@ -194,7 +205,7 @@
                 <button class="ctrl-btn stop-on" id="btnStateStop">Stop</button>
               </div>
               <div class="btn-group">
-                <button class="ctrl-btn danger" id="btnEstop">E-STOP</button>
+                <button class="ctrl-btn danger" id="btnEstop">Software stop</button>
                 <button class="ctrl-btn" id="btnClearEstop">Request arm</button>
               </div>
             </div>
@@ -210,7 +221,7 @@
                 <select id="selDur" class="field-select" aria-label="Duration">
                   <option value="120" selected>120 s</option>
                   <option value="60">60 s</option>
-                  <option value="0">Manual stop</option>
+                  <option value="0">Manual stop (max 1 h)</option>
                 </select>
                 <button class="ctrl-btn rec-btn" id="btnRecToggle">REC .NPZ</button>
               </div>
@@ -355,12 +366,9 @@
       <p class="modal-desc">Connect to <code>telemetry_websocket_bridge.py</code> for live teleop, .npz recording and voxel streaming.</p>
       <div class="form-field">
         <label for="inpWsUrl">Bridge URL</label>
-        <input type="text" id="inpWsUrl" value="ws://localhost:8765" />
+        <input type="url" id="inpWsUrl" value="ws://localhost:8765" />
       </div>
-      <div class="form-grid-2">
-        <div class="form-field"><label for="inpEspIp">ESP32-S3 (UDP :9999)</label><input type="text" id="inpEspIp" value="192.168.4.1" /></div>
-        <div class="form-field"><label for="inpLuckfoxIp">Luckfox (UDP :9998)</label><input type="text" id="inpLuckfoxIp" value="172.32.0.93" /></div>
-      </div>
+      <p class="modal-desc">Device IPs are configured on the bridge host using <code>NEUMA_ESP32_IP</code> and <code>NEUMA_LUCKFOX_IP</code>. Connect only to a trusted bridge. A connection never arms the rover.</p>
       <div class="modal-footer">
         <button class="btn-ghost btn-light" id="disconnectBridgeBtn">Disconnect</button>
         <button class="btn-solid" id="connectBridgeBtn">Connect</button>
