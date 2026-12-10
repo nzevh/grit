@@ -15,6 +15,8 @@ var twin: NeumaRoverTwin
 var camera_mode := 0
 var replay=preload("res://scripts/rover_replay.gd").new()
 var world: Node3D
+var stage: NeumaEnvironment
+var control = preload("res://scripts/control_client.gd").new()
 var view: SubViewportContainer
 var status: Label
 var stats: Label
@@ -37,6 +39,7 @@ func _ready() -> void:
 	make_ui()
 	bridge = Bridge.new()
 	add_child(bridge)
+	control.bridge=bridge
 	bridge.status_changed.connect(func(s: String): status.text = s)
 	bridge.message.connect(on_message)
 	udp = UdpMonitor.new()
@@ -77,20 +80,8 @@ func _unhandled_key_input(event: InputEvent) -> void:
 				if demo: demo_paused = not demo_paused
 
 func make_world() -> void:
-	var environment_node := WorldEnvironment.new()
-	var env := Environment.new()
-	env.background_mode = Environment.BG_COLOR
-	env.background_color = Color("#0a0a0a")
-	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
-	env.ambient_light_color = Color("#e4e3dd")
-	env.ambient_light_energy = 0.65
-	environment_node.environment = env
-	world.add_child(environment_node)
-	var light := DirectionalLight3D.new()
-	light.rotation_degrees = Vector3(-55,-35,0)
-	light.light_energy = 1.15
-	light.shadow_enabled = true
-	world.add_child(light)
+	stage = preload("res://scripts/environment_stage.gd").new()
+	world.add_child(stage)
 	terrain = Terrain.new()
 	world.add_child(terrain)
 	camera = Camera3D.new()
@@ -104,6 +95,22 @@ func make_world() -> void:
 	world.add_child(twin)
 	rover=twin.model
 	update_camera()
+
+func arm_dialog() -> void:
+	if not control.available:
+		status.text="Connect the local guarded bridge first"
+		return
+	var dlg:=ConfirmationDialog.new()
+	dlg.title="Arm native controls"
+	dlg.dialog_text="Dry run: no robot UDP." if not control.hardware else "Hardware commissioning only. Secure the rover, keep the physical E-stop accessible and verify the operating area. Motion requires Run then holding Space + WASD."
+	add_child(dlg)
+	dlg.confirmed.connect(func(): control.arm(); dlg.queue_free())
+	dlg.canceled.connect(dlg.queue_free)
+	dlg.popup_centered()
+
+func _notification(what: int) -> void:
+	if what==NOTIFICATION_APPLICATION_FOCUS_OUT and control!=null:
+		control.disarm()
 
 func set_camera_mode(mode: int) -> void:
 	camera_mode=mode
@@ -153,6 +160,7 @@ func replay_dialog() -> void:
 func start_replay(path: String) -> bool:
 	if not replay.load_file(path): return false
 	replay.stop_capture()
+	control.disarm()
 	bridge.disconnect_bridge()
 	udp.stop()
 	demo=false
@@ -213,6 +221,7 @@ func load_demo() -> void:
 	if udp != null:
 		udp.stop()
 	if bridge != null:
+		control.disarm()
 		bridge.disconnect_bridge()
 	terrain.reset()
 	reset_twin()
@@ -243,6 +252,7 @@ func connect_udp() -> void:
 	replay.stop_playback()
 	replay.stop_capture()
 	ui.clear_history()
+	control.disarm()
 	bridge.disconnect_bridge()
 	if udp.start() != OK:
 		return
@@ -257,7 +267,7 @@ func connect_live() -> void:
 	var address := url.text.strip_edges()
 	var dialog := ConfirmationDialog.new()
 	dialog.title="Connect to existing bridge"
-	dialog.dialog_text="Monitoring only. The legacy bridge sends motor heartbeats. Secure the rover / disable motor power before connecting, and close other control clients."
+	dialog.dialog_text="Use the guarded local bridge for native controls (dry run by default). For any hardware connection, secure the rover and isolate motor power during commissioning. Legacy bridges are monitor-only in this app but may send cached commands."
 	dialog.confirmed.connect(func():
 		replay.stop_playback()
 		replay.stop_capture()
@@ -267,6 +277,8 @@ func connect_live() -> void:
 		terrain.reset()
 		reset_twin()
 		telemetry.clear()
+		control.disarm()
+		control.reset()
 		bridge.connect_bridge(address))
 	dialog.close_requested.connect(dialog.queue_free)
 	dialog.canceled.connect(dialog.queue_free)
@@ -277,6 +289,9 @@ func connect_live() -> void:
 func on_message(data: Dictionary,event_ms: int = -1) -> void:
 	if event_ms<0:
 		if replay.playing: return
+		if control.ingest(data):
+			if data.get("type")=="guard_hello": status.text=control.status
+			return
 		replay.capture(data,Time.get_ticks_msec())
 	var kind: String = str(data.get("type",""))
 	if kind not in ["esp32_pose","esp32_sys_diag","esp32_tof","neuma_dual_telemetry","rec_status","rec_saved"]:
@@ -293,6 +308,9 @@ func on_message(data: Dictionary,event_ms: int = -1) -> void:
 
 func _process(dt: float) -> void:
 	var now:=Time.get_ticks_msec()
+	var focus_owner:=get_viewport().gui_get_focus_owner()
+	var safe: bool=get_window().has_focus() and ui.pages[0].visible and ui.dock.visible and not demo and not replay.playing and not (focus_owner is LineEdit or focus_owner is TextEdit or focus_owner is OptionButton)
+	control.step(now,safe,Input.is_physical_key_pressed(KEY_SPACE),float(Input.is_physical_key_pressed(KEY_W))-float(Input.is_physical_key_pressed(KEY_S)),float(Input.is_physical_key_pressed(KEY_D))-float(Input.is_physical_key_pressed(KEY_A)))
 	if replay.playing:
 		for event in replay.drain(now):
 			on_message(event.packet,replay.playback_start+int(event.ms))
@@ -478,6 +496,7 @@ func import_ply(path: String) -> Error:
 		imported.apply_delta([floori(x/Grid.CELL+Grid.ORIGIN+0.00001),floori(y/Grid.CELL+Grid.ORIGIN+0.00001),z,255,0.0])
 	if imported.mapped==0: return ERR_INVALID_DATA
 	demo=false
+	control.disarm()
 	bridge.disconnect_bridge()
 	udp.stop()
 	telemetry.clear()

@@ -2,7 +2,7 @@ class_name NeumaMaterials
 extends RefCounted
 # Original, deterministic procedural PBR detail layers. These are visual
 # materials only; they never alter the mapped height/class data.
-const SIZE := 96
+const SIZE := 128
 const LAYERS := 6
 static var cached: Dictionary = {}
 
@@ -22,6 +22,11 @@ static func build() -> Dictionary:
 		var noise := FastNoiseLite.new()
 		noise.seed = 9001+cls*137
 		noise.frequency = [0.08,0.32,0.16,0.24,0.1,0.18][cls]
+		var grain := FastNoiseLite.new()
+		grain.seed = 561+cls*71
+		grain.noise_type = FastNoiseLite.TYPE_CELLULAR
+		grain.cellular_return_type = FastNoiseLite.RETURN_DISTANCE2_SUB
+		grain.frequency = 0.27 if cls==2 else 0.44
 		var height := PackedFloat32Array()
 		height.resize(SIZE*SIZE)
 		var albedo := Image.create_empty(SIZE,SIZE,false,Image.FORMAT_RGB8)
@@ -31,6 +36,7 @@ static func build() -> Dictionary:
 			for x in range(SIZE):
 				var n := periodic_noise(noise,x,y)*0.5+0.5
 				var micro := periodic_noise(noise,(x*7)%SIZE,(y*7)%SIZE)*0.5+0.5
+				var stone := clampf(periodic_noise(grain,x,y)*0.5+0.5,0.0,1.0)
 				var tint := 0.8+0.2*n
 				var h := n*0.3+micro*0.1
 				var r: float = [0.36,0.91,0.96,0.92,0.78,0.9][cls]
@@ -44,11 +50,12 @@ static func build() -> Dictionary:
 						tint = 0.58+micro*0.42
 						h = n*0.24+micro*0.45
 					2: # granular gravel bedding
-						tint = 0.55+n*0.45
-						h = n*0.7+micro*0.2
+						tint = 0.48+stone*0.42+n*0.10
+						h = stone*0.8+micro*0.18
+						r = 0.75+stone*0.22
 					3: # grassy soil, mottled green variation
-						tint = 0.58+n*0.42
-						h = n*0.35+micro*0.3
+						tint = 0.55+n*0.25+stone*0.20
+						h = n*0.35+stone*0.38+micro*0.1
 					4: # chipped raised base
 						tint = 0.7+n*0.3
 						h = n*0.22+micro*0.1

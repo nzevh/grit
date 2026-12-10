@@ -191,3 +191,9 @@ Native controls are still monitoring-only.
 - Port NPZ recording and command service after watchdog, timeout, emergency-stop,
   and hardware-in-loop validation. The web dashboard remains the control interface.
 - Add firmware-level delta recovery and uncertainty fields.
+
+## Milestone 5: guarded controls and lighting
+See [CONTROL_AND_LIGHTING.md](CONTROL_AND_LIGHTING.md) for the new
+local-only dry-run-first bridge, native hold-to-drive controls, NPZ flow,
+procedural environment presets and tests. Hardware commissioning and
+GPU validation are still required.

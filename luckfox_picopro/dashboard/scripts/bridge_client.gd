@@ -7,12 +7,14 @@ var socket := WebSocketPeer.new()
 var active := false
 var connected := false
 var deadline := 0
+var address := ""
 
 func connect_bridge(url: String) -> void:
 	disconnect_bridge()
 	if not (url.begins_with("ws://") or url.begins_with("wss://")):
 		status_changed.emit("Invalid WebSocket URL")
 		return
+	address = url
 	socket = WebSocketPeer.new()
 	var error := socket.connect_to_url(url)
 	if error != OK:

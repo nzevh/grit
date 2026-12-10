@@ -228,6 +228,10 @@ func build_map(page: Control) -> void:
 		b.button_pressed = i == 0
 	choice(camera_bar,["Orbit","Follow","Virtual FPV","Top","Rover close-up"],func(i): app.set_camera_mode(i))
 	choice(camera_bar,["High","Medium","Low"],func(i): app.terrain.set_quality(i))
+	var lighting_bar := box(center,true,3)
+	text_label(lighting_bar,"Lighting",12,MUTED)
+	choice(lighting_bar,["Daylight","Overcast","Studio","Night"],func(i): app.stage.set_preset(i))
+	btn(lighting_bar,"Survey boundary",func(): app.stage.perimeter.visible=not app.stage.perimeter.visible,true).button_pressed=true
 	var twin_bar := box(center,true,3)
 	btn(twin_bar,"Trail",func(): app.twin.show_path=not app.twin.show_path,true).button_pressed=true
 	btn(twin_bar,"Range rays",func(): app.twin.show_rays=not app.twin.show_rays,true).button_pressed=true
@@ -275,37 +279,32 @@ func build_map(page: Control) -> void:
 	app.diagnostics.hide()
 	var d := box(page,true,5)
 	dock = d
-	c = card(d,"Mode & Safety","MONITOR")
+	c = card(d,"Mode & Safety","GUARDED")
 	var h := box(c,true)
-	btn(h,"Mode 1: Log")
-	btn(h,"Mode 2: Map")
+	btn(h,"Mode 1: Log",func(): app.control.select_mode(0))
+	btn(h,"Mode 2: Map",func(): app.control.select_mode(1))
 	h = box(c,true)
-	btn(h,"Run",func(): if app.demo: app.demo_paused=false)
-	btn(h,"Pause",func(): if app.demo: app.demo_paused=true)
-	btn(h,"Stop",func(): if app.demo: app.demo_paused=true)
+	btn(h,"Run",func():
+		if app.demo: app.demo_paused=false
+		elif app.control.token!="": app.control.run_requested=true)
+	btn(h,"Pause",func(): app.demo_paused=true; app.control.pause())
+	btn(h,"Disarm",func(): app.demo_paused=true; app.control.disarm())
 	h = box(c,true)
-	var emergency := btn(h,"E-STOP")
+	var emergency := btn(h,"SOFT STOP",func(): app.control.stop())
 	emergency.add_theme_color_override("font_disabled_color",Color("#e5484d"))
-	btn(h,"Clear latch")
+	btn(h,"Arm",app.arm_dialog)
+	labels["guard"]=mono(c,"Monitor only",11,MUTED)
 	btn(c,"Demo terrain",app.load_demo)
-	c = card(d,"Mode 1 .NPZ Recorder","MONITOR ONLY")
+	c = card(d,"Mode 1 .NPZ Recorder","GUARDED")
 	h = box(c,true)
-	choice(h,["Loc A","Loc B"])
-	choice(h,["10 s","30 s","60 s"])
-	btn(h,"REC .NPZ")
+	choice(h,["Loc A","Loc B"],func(i): app.control.location=["locA","locB"][i])
+	choice(h,["30 s","10 s","60 s","120 s"],func(i): app.control.duration=[30,10,60,120][i])
+	btn(h,"REC .NPZ",func(): app.control.record(true))
+	btn(h,"Save",func(): app.control.record(false))
 	h = box(c,true)
-	for name_text in ["0 Tile","1 Asphalt","2 Gravel","3 Grass","4 Lifted","5 Auto"]: btn(h,name_text)
+	choice(h,["Tile","Asphalt","Gravel","Grass","Lifted"],func(i): app.control.surface=i)
 	h = box(c,true)
-	for name_text in ["0.20","0.35","0.50"]: btn(h,name_text)
-	var speed := HSlider.new()
-	speed.min_value = 0.15
-	speed.max_value = 0.8
-	speed.step = 0.05
-	speed.value = 0.35
-	speed.editable = false
-	speed.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	h.add_child(speed)
-	mono(h,"0.35 m/s",11,MUTED)
+	mono(h,"Commissioning cap: 0.30 m/s",11,MUTED)
 	h = box(c,true)
 	var smooth := CheckButton.new()
 	smooth.text = "Auto smooth"
@@ -322,7 +321,7 @@ func build_map(page: Control) -> void:
 	var percentage := mono(h,"80%",11)
 	strength.value_changed.connect(func(v): percentage.text="%d%%"%roundi(v*100); app.terrain.set_smoothing(v))
 	labels["rec"] = mono(c,"IDLE · — samples",12,MUTED)
-	c = card(d,"Drive (20 Hz)","SIM ONLY")
+	c = card(d,"Drive (20 Hz)","HOLD TO DRIVE")
 	h = box(c,true)
 	btn(h,"Manual")
 	btn(h,"Cruise")
@@ -339,10 +338,11 @@ func build_map(page: Control) -> void:
 	btn(grid,"W")
 	grid.add_child(Control.new())
 	for key in ["A","S","D"]: btn(grid,key)
-	btn(keys,"SPACE · PAUSE",func(): if app.demo: app.demo_paused = not app.demo_paused)
-	text_label(c,"Hardware motion disabled",12,MUTED)
+	btn(keys,"HOLD SPACE")
+	text_label(c,"Space + WASD · 0.30 m/s cap",12,MUTED)
 
 func switch(i: int) -> void:
+	if i!=0: app.control.disarm()
 	for j in range(pages.size()):
 		pages[j].visible = j == i
 		tabs[j].set_pressed_no_signal(j==i)
@@ -360,7 +360,7 @@ func connection_dialog() -> void:
 	v.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT,Control.PRESET_MODE_MINSIZE,12)
 	text_label(v,"Monitor telemetry only. Secure rover before connecting.",14,MUTED)
 	app.url = LineEdit.new()
-	app.url.text = "ws://127.0.0.1:8765"
+	app.url.text = "ws://127.0.0.1:8766"
 	v.add_child(app.url)
 	var h := box(v,true)
 	btn(h,"Connect",func(): app.connect_live(); dialog.queue_free())
@@ -440,6 +440,7 @@ func capture(packet: Dictionary) -> void:
 			charts[pair[0]].queue_redraw()
 
 func refresh() -> void:
+	set_label("guard",app.control.status)
 	var t: Dictionary = app.telemetry
 	for key in ["imu_ovf","imu_temp","rms_g","i2c_err","npu_ms","rtt_us","lf_ram_mb","gz","z_drift","slip","cue_yaw","cue_cur","cue_vib"]: set_label(key,val(key))
 	for key in meters:
@@ -460,7 +461,7 @@ func refresh() -> void:
 	set_label("cobs",val("rx_win")+" win / "+val("crc_drops")+" drops")
 	set_label("mag",val("mx")+" / "+val("my")+" / "+val("mz"))
 	set_label("mem",val("sram_b"," B")+" / "+val("psram_b"," B"))
-	set_label("rec","Recording: "+val("recording")+" · "+val("raw_samples")+" samples")
+	set_label("rec","Saved: "+val("filename") if t.get("type")=="rec_saved" else "Recording: "+val("recording")+" · "+val("raw_samples")+" samples")
 	set_label("twin_state","%s · ToF %d/64"%[app.twin.source,app.twin.valid_zones if app.twin.rays_mesh.visible else 0])
 	var p: Vector3 = app.rover.position
 	var coords := "%.2f, %.2f, %.2f m"%[p.x,-p.z,p.y]

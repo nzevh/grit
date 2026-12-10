@@ -13,7 +13,10 @@ void fragment() {
 	float layer = clamp(floor(surface_class+0.5),0.0,5.0);
 	float scale = layer < 0.5 ? 4.0 : (layer < 1.5 ? 18.0 : 10.0);
 	vec3 uv = vec3(world_position.xz*scale,layer);
-	ALBEDO = COLOR.rgb * texture(albedo_layers,uv).rgb;
+	float macro = texture(albedo_layers,vec3(world_position.xz*0.63,layer)).r;
+	ALBEDO = COLOR.rgb * texture(albedo_layers,uv).rgb * mix(0.83,1.11,macro);
+	// Subtle micro-occlusion from the generated grain, not measured geometry.
+	AO = mix(0.8,1.0,texture(albedo_layers,uv).r);
 	ROUGHNESS = texture(roughness_layers,uv).r;
 	METALLIC = 0.0;
 	// Construct a view-space frame from world X and Z projected onto the
