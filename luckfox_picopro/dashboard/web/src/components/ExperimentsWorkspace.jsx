@@ -4,7 +4,7 @@ import { Button, Card, CardHeader, Badge, Table, TableHeader, TableBody, TableRo
 export function ExperimentsWorkspace() {
   return (
     <Region as="section" className="workspace ws-page" id="view-eval" role="tabpanel" aria-labelledby="tab-eval">
-  <header className="page-head"><span className="eyebrow">Validation</span><h2>Experiments</h2><p>Validation protocols, experimental results and mission exports.</p></header>
+  <header className="page-head"><span className="eyebrow">Validation</span><h2>Validation lab<span className="title-period">.</span></h2><p>Validation protocols, experimental results and mission exports.</p></header>
   <div className="bento-grid bento-eval">
     <Card className="card plot-card" as="article">
       <CardHeader className="card-header"><h3>Exp 1: confusion matrix (Loc B)</h3><Badge className="badge">6-ch CNN</Badge></CardHeader>
@@ -21,7 +21,7 @@ export function ExperimentsWorkspace() {
       </CardHeader>
       <div className="canvas-wrap"><Surface className="plot-canvas" id="plotLoopClosure" /></div>
     </Card>
-    <Card className="card table-card span-2" as="article">
+    <Card className="card table-card validation-matrix span-2" as="article">
       <CardHeader className="card-header"><h3>Ten-experiment validation matrix</h3><Badge className="badge">Project NEUMA</Badge></CardHeader>
       <div className="table-scroll">
         <Table className="data-table">

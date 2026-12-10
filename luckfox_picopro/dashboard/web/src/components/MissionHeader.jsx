@@ -16,13 +16,8 @@ export function MissionHeader() {
       <ChevronDown className="connection-chevron" aria-hidden="true" />
     </Button>
   </div>
-  <TabsList className="nav-tabs" role="tablist" aria-label="Workspaces">
-    <TabsTrigger className="nav-tab" id="tab-map" data-ws="view-map" role="tab" aria-controls="view-map" type="button"><Layers3 className="nav-icon" aria-hidden="true" /><span>3D Map</span><kbd>1</kbd></TabsTrigger>
-    <TabsTrigger className="nav-tab" id="tab-sensors" data-ws="view-sensors" role="tab" aria-controls="view-sensors" type="button"><Activity className="nav-icon" aria-hidden="true" /><span>Sensors</span><kbd>2</kbd></TabsTrigger>
-    <TabsTrigger className="nav-tab" id="tab-npu" data-ws="view-npu" role="tab" aria-controls="view-npu" type="button"><Cpu className="nav-icon" aria-hidden="true" /><span>NPU &amp; UART</span><kbd>3</kbd></TabsTrigger>
-    <TabsTrigger className="nav-tab" id="tab-eval" data-ws="view-eval" role="tab" aria-controls="view-eval" type="button"><FlaskConical className="nav-icon" aria-hidden="true" /><span>Experiments</span><kbd>4</kbd></TabsTrigger>
-  </TabsList>
   <div className="topbar-right">
+    <span className="header-command-label">Map tools</span>
     <ButtonGroup className="panel-toggles" id="mapPanelToggles">
       <Button className="icon-btn active" id="toggleLeftBtn" aria-pressed="true" title="Left panel [L]" aria-label="Toggle left panel" type="button"><PanelLeft className="action-icon" aria-hidden="true" /></Button>
       <Button className="icon-btn active" id="toggleRightBtn" aria-pressed="true" title="Right panel [R]" aria-label="Toggle right panel" type="button"><PanelRight className="action-icon" aria-hidden="true" /></Button>
@@ -40,4 +35,17 @@ export function MissionHeader() {
   </div>
 </header>
   );
+}
+
+export function WorkspaceNavigation() {
+ return <nav className="workspace-nav" aria-label="Mission workspaces">
+ <span className="rail-label">Workspace</span>
+  <TabsList className="nav-tabs" role="tablist" aria-label="Workspaces">
+    <TabsTrigger className="nav-tab" id="tab-map" data-ws="view-map" role="tab" aria-controls="view-map" type="button"><Layers3 className="nav-icon" aria-hidden="true" /><span>3D Map</span><kbd>1</kbd></TabsTrigger>
+    <TabsTrigger className="nav-tab" id="tab-sensors" data-ws="view-sensors" role="tab" aria-controls="view-sensors" type="button"><Activity className="nav-icon" aria-hidden="true" /><span>Sensors</span><kbd>2</kbd></TabsTrigger>
+    <TabsTrigger className="nav-tab" id="tab-npu" data-ws="view-npu" role="tab" aria-controls="view-npu" type="button"><Cpu className="nav-icon" aria-hidden="true" /><span>NPU &amp; UART</span><kbd>3</kbd></TabsTrigger>
+    <TabsTrigger className="nav-tab" id="tab-eval" data-ws="view-eval" role="tab" aria-controls="view-eval" type="button"><FlaskConical className="nav-icon" aria-hidden="true" /><span>Experiments</span><kbd>4</kbd></TabsTrigger>
+  </TabsList>
+ <div className="rail-footer"><span className="rail-dot"/>NEUMA</div>
+ </nav>;
 }

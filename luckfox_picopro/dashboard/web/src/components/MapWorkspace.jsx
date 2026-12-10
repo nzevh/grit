@@ -1,3 +1,4 @@
+import { Layers3, ListFilter, Navigation, CircleDot, Radio, ShieldCheck } from "lucide-react";
 import { Reading, Region, Surface, Legend, Joystick } from "../missionContext";
 import { Button, Card, CardHeader, Badge, Slider, Switch, NativeSelect, Label, ButtonGroup,Meter } from "./ui/primitives.jsx";
 
@@ -6,6 +7,7 @@ export function MapWorkspace() {
     <Region as="section" className="workspace active" id="view-map" role="tabpanel" aria-labelledby="tab-map">
   <Region as="div" className="map-layout" id="mapLayout">
     <aside className="sidebar sidebar-left" id="leftSidebar">
+      <div className="inspector-label"><ListFilter size={15}/> Terrain &amp; hardware</div>
       <Card className="card" as="div">
         <CardHeader className="card-header"><h3>Surface Classes</h3><Badge className="badge">5×5 cm</Badge></CardHeader>
         <Legend />
@@ -48,6 +50,7 @@ export function MapWorkspace() {
     </aside>
     <Region as="div" className="viewport-center" id="viewportContainer">
       <Surface id="webgl-canvas" />
+      <div className="viewport-title"><Layers3 size={17}/><div><strong>Terrain map</strong><span>Local 3D view · 5 cm grid</span></div></div>
       <div className="viewport-toolbar-top">
         <ButtonGroup className="segmented" id="renderModeSeg" role="group" aria-label="Shader mode">
           <Button data-rmode="class" className="active" type="button">Classes</Button>
@@ -67,6 +70,7 @@ export function MapWorkspace() {
       <div className="viewport-hud-badge"><Reading as="span" id="hudCoord">X 0.00m · Y 0.00m · Z 0.00m</Reading><span className="sep">|</span><Reading as="span" id="hudSteer">STRAIGHT</Reading></div>
     </Region>
     <aside className="sidebar sidebar-right" id="rightSidebar">
+      <div className="inspector-label"><Radio size={15}/> Live analysis</div>
       <Card className="card" as="div">
         <CardHeader className="card-header"><h3>RV1106 NPU</h3><Badge className="badge">RKNPU2</Badge></CardHeader>
         <div className="pred-banner">
@@ -114,7 +118,7 @@ export function MapWorkspace() {
     </aside>
     <section className="control-dock" id="controlDock" aria-label="Controls">
       <div className="dock-section">
-        <div className="dock-header"><span>Mode &amp; Safety</span><Reading as="span" className="mono" id="dockTimerLabel">T+00:00:00</Reading></div>
+        <div className="dock-header"><span><ShieldCheck size={15}/> Mission control</span><Reading as="span" className="mono" id="dockTimerLabel">T+00:00:00</Reading></div>
         <ButtonGroup className="btn-group">
           <Button className="ctrl-btn" id="btnMode1" type="button">Mode 1: Log</Button>
           <Button className="ctrl-btn active" id="btnMode2" type="button">Mode 2: Map</Button>
@@ -130,7 +134,7 @@ export function MapWorkspace() {
         </ButtonGroup>
       </div>
       <div className="dock-section dock-section-wide">
-        <div className="dock-header"><span>Mode 1 .NPZ Recorder</span><Reading as="span" className="mono" id="recStatusBadge">IDLE · 0.0k smp</Reading></div>
+        <div className="dock-header"><span><CircleDot size={15}/> Recorder &amp; map settings</span><Reading as="span" className="mono" id="recStatusBadge">IDLE · 0.0k smp</Reading></div>
         <div className="recorder-row">
           <NativeSelect id="selLoc" className="field-select" aria-label="Location"><option value="locA">locA (train)</option><option value="locB">locB (held-out)</option><option value="bench">bench (lifted)</option></NativeSelect>
           <NativeSelect id="selDur" className="field-select" aria-label="Duration" defaultValue="120"><option value="120">120 s</option><option value="60">60 s</option><option value="0">Manual stop (max 1 h)</option></NativeSelect>
@@ -168,7 +172,7 @@ export function MapWorkspace() {
         </div>
       </div>
       <div className="dock-section">
-        <div className="dock-header"><span>Drive (20 Hz)</span><Reading as="span" className="mono" id="steerTelemetryLine">Δv +0.00</Reading></div>
+        <div className="dock-header"><span><Navigation size={15}/> Drive · 20 Hz</span><Reading as="span" className="mono" id="steerTelemetryLine">Δv +0.00</Reading></div>
         <ButtonGroup className="btn-group">
           <Button className="ctrl-btn" id="btnDriveManual" type="button">Manual</Button>
           <Button className="ctrl-btn" id="btnDriveCruise" type="button">Cruise</Button>

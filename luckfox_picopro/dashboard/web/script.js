@@ -40,7 +40,7 @@ set('legend',[...CLASSES.map(c=>({id:c.id,name:c.name,color:c.hex})),{id:'tof',n
 // ============================================================================
 const viewportEl = $('#viewportContainer');
 const canvasEl   = $('#webgl-canvas');
-const BG = 0x101010;
+const BG = 0x171717;
 let lastRenderTime = 0;
 let sceneNeedsRender = true;
 const invalidateRender = () => { sceneNeedsRender = true; };
@@ -97,9 +97,13 @@ scene.add(new THREE.HemisphereLight(0xffffff, 0x545454, 1.55));
 const keyLight = new THREE.DirectionalLight(0xffffff, 2.0);
 keyLight.position.set(5, -6, 9);
 scene.add(keyLight);
+// Soft neutral fill makes the dark acrylic chassis readable against the canvas.
+const fillLight = new THREE.DirectionalLight(0xffffff, 0.75);
+fillLight.position.set(-3, 4, 5);
+scene.add(fillLight);
 
 // Reference guides only; terrain mapping continues to use 5 cm cells.
-const refGrid = new THREE.GridHelper(10, 100, 0x646464, 0x353535);
+const refGrid = new THREE.GridHelper(10, 100, 0x858585, 0x505050);
 refGrid.material.toneMapped = false;
 refGrid.rotation.x = Math.PI / 2;
 refGrid.position.z = -0.003;

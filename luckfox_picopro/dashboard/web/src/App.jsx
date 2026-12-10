@@ -1,7 +1,7 @@
 import { MissionProvider,useMission,useField } from "./missionContext";
 import { Tabs } from "./components/ui/tabs";
 import { TooltipProvider } from "./components/ui/tooltip";
-import { MissionHeader } from "./components/MissionHeader";
+import { MissionHeader, WorkspaceNavigation } from "./components/MissionHeader";
 import { LiveTelemetry } from "./components/LiveTelemetry";
 import { MissionStatus } from "./components/MissionStatus";
 import { MapWorkspace } from "./components/MapWorkspace";
@@ -16,7 +16,7 @@ function MissionShell(){
  return <>
   <div className="boot-error" id="bootError" role="alert" hidden={!failed}><strong>Mission engine could not initialize.</strong> Reload after checking WebGL support and browser console. No rover connection has been requested.</div>
   <Tabs value={workspace} onValueChange={v=>store.dispatch("workspace",v)} className="app-shell">
-   <MissionHeader/><LiveTelemetry/><MissionStatus/>
+   <MissionHeader/><WorkspaceNavigation/><LiveTelemetry/><MissionStatus/>
    <main className="main-stage"><MapWorkspace/><SensorsWorkspace/><InferenceWorkspace/><ExperimentsWorkspace/></main>
   </Tabs>
   <ConnectionDialog/><OverviewDialog/><Notifications/>
