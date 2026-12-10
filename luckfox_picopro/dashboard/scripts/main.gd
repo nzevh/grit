@@ -11,6 +11,9 @@ var bridge: NeumaBridge
 var udp: NeumaUdpMonitor
 var camera: Camera3D
 var rover: Node3D
+var twin: NeumaRoverTwin
+var camera_mode := 0
+var replay=preload("res://scripts/rover_replay.gd").new()
 var world: Node3D
 var view: SubViewportContainer
 var status: Label
@@ -92,41 +95,81 @@ func make_world() -> void:
 	world.add_child(terrain)
 	camera = Camera3D.new()
 	camera.fov = 53
-	camera.near = 0.02
+	camera.near = 0.005
 	camera.far = 100
 	world.add_child(camera)
 	camera.make_current()
 	terrain.camera = camera
-	rover = Node3D.new()
-	world.add_child(rover)
-	box_part(rover,Vector3(0.24,0.055,0.15),Vector3(0,0.075,0),Color("#233847"))
-	box_part(rover,Vector3(0.17,0.025,0.12),Vector3(0,0.115,0),Color("#b1bdc6"))
-	box_part(rover,Vector3(0.035,0.04,0.035),Vector3(0.10,0.14,0),Color("#4ac9ac"))
-	for side in [-1,1]:
-		var wheel := MeshInstance3D.new()
-		var cylinder := CylinderMesh.new()
-		cylinder.top_radius=0.041
-		cylinder.bottom_radius=0.041
-		cylinder.height=0.025
-		wheel.mesh=cylinder
-		wheel.material_override=Assets.material(Color("#13171b"))
-		wheel.rotation.z=PI/2
-		# Rover forward is +X, wheel axes are along Z.
-		wheel.rotation=Vector3(PI/2,0,0)
-		wheel.position=Vector3(-0.025,0.041,side*0.086)
-		rover.add_child(wheel)
+	twin = preload("res://scripts/rover_twin.gd").new()
+	world.add_child(twin)
+	rover=twin.model
 	update_camera()
 
-func box_part(parent: Node3D,size: Vector3,pos: Vector3,color: Color) -> void:
-	var mesh := MeshInstance3D.new()
-	var shape := BoxMesh.new()
-	shape.size=size
-	mesh.mesh=shape
-	mesh.material_override=Assets.material(color)
-	mesh.position=pos
-	parent.add_child(mesh)
+func set_camera_mode(mode: int) -> void:
+	camera_mode=mode
+	following=mode in [1,4]
+	if mode==0: pitch=.75; radius=5.5
+	if mode==1: radius=.55; pitch=.55; focus=rover.position+Vector3(0,.05,0)
+	if mode==2: radius=.4
+	if mode==3: pitch=1.55; radius=7
+	if mode==4: pitch=.75; radius=.32; focus=rover.position
+	update_camera()
+
+func reset_twin() -> void:
+	twin.reset_session()
+
+func stop_local_session() -> void:
+	replay.stop_capture()
+	replay.stop_playback()
+
+func local_capture_dialog() -> void:
+	if demo or replay.playing:
+		status.text="Connect live telemetry before capture"
+		return
+	var dlg:=FileDialog.new()
+	dlg.access=FileDialog.ACCESS_FILESYSTEM
+	dlg.file_mode=FileDialog.FILE_MODE_SAVE_FILE
+	dlg.current_file="neuma_telemetry.jsonl"
+	dlg.filters=PackedStringArray(["*.jsonl ; NEUMA local capture"])
+	add_child(dlg)
+	dlg.file_selected.connect(func(path: String):
+		status.text="Local telemetry capture" if replay.start_capture(path,Time.get_ticks_msec()) else replay.error
+		dlg.queue_free())
+	dlg.canceled.connect(dlg.queue_free)
+	dlg.popup_centered_ratio(.7)
+
+func replay_dialog() -> void:
+	var dlg:=FileDialog.new()
+	dlg.access=FileDialog.ACCESS_FILESYSTEM
+	dlg.file_mode=FileDialog.FILE_MODE_OPEN_FILE
+	dlg.filters=PackedStringArray(["*.jsonl ; NEUMA local capture"])
+	add_child(dlg)
+	dlg.file_selected.connect(func(path: String):
+		status.text="Offline replay" if start_replay(path) else replay.error
+		dlg.queue_free())
+	dlg.canceled.connect(dlg.queue_free)
+	dlg.popup_centered_ratio(.7)
+
+func start_replay(path: String) -> bool:
+	if not replay.load_file(path): return false
+	replay.stop_capture()
+	bridge.disconnect_bridge()
+	udp.stop()
+	demo=false
+	terrain.reset()
+	reset_twin()
+	telemetry.clear()
+	ui.clear_history()
+	replay.start_playback(Time.get_ticks_msec())
+	return true
+
 
 func update_camera() -> void:
+	if camera_mode==2:
+		# Virtual inspection view, explicitly not a real camera feed.
+		camera.position=rover.position+rover.basis*Vector3(.09,.13,0)
+		camera.look_at(camera.position+rover.basis*Vector3(1,-.12,0))
+		return
 	camera.position=focus+Vector3(cos(yaw)*cos(pitch),sin(pitch),sin(yaw)*cos(pitch))*radius
 	camera.look_at(focus)
 
@@ -134,6 +177,7 @@ func on_view_input(event: InputEvent) -> void:
 	if event is InputEventMouseButton:
 		if event.button_index == MOUSE_BUTTON_RIGHT:
 			orbiting=event.pressed
+			if orbiting and camera_mode==2: set_camera_mode(1)
 		elif event.pressed and event.button_index == MOUSE_BUTTON_WHEEL_UP:
 			radius=maxf(0.25,radius*0.85)
 			update_camera()
@@ -164,11 +208,14 @@ func inspect_cell(screen_pos: Vector2) -> void:
 	inspect.text="No mapped cell"
 
 func load_demo() -> void:
+	replay.stop_playback()
+	replay.stop_capture()
 	if udp != null:
 		udp.stop()
 	if bridge != null:
 		bridge.disconnect_bridge()
 	terrain.reset()
+	reset_twin()
 	telemetry.clear()
 	ui.clear_history()
 	demo=true
@@ -193,12 +240,15 @@ func load_demo() -> void:
 	update_camera()
 
 func connect_udp() -> void:
+	replay.stop_playback()
+	replay.stop_capture()
 	ui.clear_history()
 	bridge.disconnect_bridge()
 	if udp.start() != OK:
 		return
 	demo=false
 	terrain.reset()
+	reset_twin()
 	telemetry.clear()
 
 func connect_live() -> void:
@@ -209,10 +259,13 @@ func connect_live() -> void:
 	dialog.title="Connect to existing bridge"
 	dialog.dialog_text="Monitoring only. The legacy bridge sends motor heartbeats. Secure the rover / disable motor power before connecting, and close other control clients."
 	dialog.confirmed.connect(func():
+		replay.stop_playback()
+		replay.stop_capture()
 		ui.clear_history()
 		udp.stop()
 		demo=false
 		terrain.reset()
+		reset_twin()
 		telemetry.clear()
 		bridge.connect_bridge(address))
 	dialog.close_requested.connect(dialog.queue_free)
@@ -221,7 +274,10 @@ func connect_live() -> void:
 	add_child(dialog)
 	dialog.popup_centered()
 
-func on_message(data: Dictionary) -> void:
+func on_message(data: Dictionary,event_ms: int = -1) -> void:
+	if event_ms<0:
+		if replay.playing: return
+		replay.capture(data,Time.get_ticks_msec())
 	var kind: String = str(data.get("type",""))
 	if kind not in ["esp32_pose","esp32_sys_diag","esp32_tof","neuma_dual_telemetry","rec_status","rec_saved"]:
 		return
@@ -233,28 +289,30 @@ func on_message(data: Dictionary) -> void:
 			for cell in cells:
 				if cell is Array:
 					terrain.grid.apply_delta(cell)
-	if kind in ["esp32_pose","neuma_dual_telemetry"]:
-		var vals: Array=[data.get("x"),data.get("y"),data.get("z"),data.get("yaw"),data.get("pitch"),data.get("roll")]
-		if vals.all(Grid.is_number):
-			rover.position=Vector3(float(vals[0]),float(vals[2]),-float(vals[1]))
-			# Convert the original Z-up attitude basis to Godot Y-up.
-			var original := Basis(Vector3.FORWARD*-1,float(vals[3])) * Basis(Vector3.UP,float(vals[4])) * Basis(Vector3.RIGHT,float(vals[5]))
-			var convert := Basis(Vector3.RIGHT,-PI/2)
-			rover.basis=convert*original*convert.inverse()
+	twin.ingest(data,event_ms)
 
 func _process(dt: float) -> void:
+	var now:=Time.get_ticks_msec()
+	if replay.playing:
+		for event in replay.drain(now):
+			on_message(event.packet,replay.playback_start+int(event.ms))
+		if not replay.playing: status.text="Replay finished · offline"
 	if demo and not demo_paused:
 		elapsed+=dt
-		rover.position=Vector3(0.6*cos(elapsed*0.35),0.02,0.6*sin(elapsed*0.35))
-		rover.rotation.y=-elapsed*0.35-PI/2
+		twin.demo_step(dt,elapsed,now)
+	elif not demo:
+		twin.animate(dt,now)
 	if following:
-		focus=focus.lerp(rover.position,clampf(dt*5,0,1))
+		focus=focus.lerp(rover.position+Vector3(0,.05,0),clampf(dt*5,0,1))
+		update_camera()
+	elif camera_mode==2:
 		update_camera()
 	inspector_timer+=dt
 	if inspector_timer < 0.2:
 		return
 	inspector_timer=0
 	ui.refresh()
+	twin.update_contacts(terrain.grid)
 	stats.text="%s / 160,000\n%.2f m² mapped\n%d FPS · %d queued chunks · %s" % [str(terrain.grid.mapped),terrain.grid.mapped*0.0025,Engine.get_frames_per_second(),terrain.pending_count(),"C++" if terrain.native_enabled else "GDScript"]
 	var lines: Array[String]=[]
 	for i in range(6):
@@ -344,9 +402,8 @@ func import_rover_dialog() -> void:
 		if doc.append_from_file(path,state) == OK:
 			var model := doc.generate_scene(state)
 			if model is Node3D:
-				for child in rover.get_children(): child.queue_free()
-				rover.add_child(model)
-				status.text = "Rover model loaded"
+				twin.model.replace_visual(model)
+				status.text = "Static model loaded · metres / +X forward / +Y up"
 		else: status.text = "Model import failed"
 		dlg.queue_free())
 	dlg.canceled.connect(dlg.queue_free)
@@ -426,5 +483,7 @@ func import_ply(path: String) -> Error:
 	telemetry.clear()
 	ui.clear_history()
 	terrain.reset()
+	reset_twin()
+	stop_local_session()
 	terrain.grid=imported
 	return OK

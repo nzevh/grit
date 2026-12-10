@@ -146,7 +146,7 @@ func build(owner: Control) -> void:
 	btn(toggles,"L",func(): toggle_panel(0))
 	btn(toggles,"R",func(): toggle_panel(1))
 	btn(toggles,"B",func(): toggle_panel(2))
-	btn(top,"Clear",func(): app.demo=false; app.terrain.reset())
+	btn(top,"Clear",func(): app.demo=false; app.stop_local_session(); app.terrain.reset(); app.reset_twin())
 	btn(top,"Export mesh .PLY",func(): app.export_dialog(true))
 	btn(top,"Rover model",app.import_rover_dialog)
 	btn(top,"Load .PLY",app.import_ply_dialog)
@@ -226,10 +226,19 @@ func build_map(page: Control) -> void:
 		var b := btn(camera_bar,["Surface","5 cm cubes"][i],func(): app.terrain.set_voxels(i==1),true)
 		b.button_group = surface
 		b.button_pressed = i == 0
-	btn(camera_bar,"Follow",func(): app.following = not app.following,true)
-	btn(camera_bar,"Top",func(): app.following=false; app.pitch=1.55; app.radius=7; app.update_camera())
-	btn(camera_bar,"Iso",func(): app.following=false; app.pitch=0.75; app.radius=5.5; app.update_camera())
+	choice(camera_bar,["Orbit","Follow","Virtual FPV","Top","Rover close-up"],func(i): app.set_camera_mode(i))
 	choice(camera_bar,["High","Medium","Low"],func(i): app.terrain.set_quality(i))
+	var twin_bar := box(center,true,3)
+	btn(twin_bar,"Trail",func(): app.twin.show_path=not app.twin.show_path,true).button_pressed=true
+	btn(twin_bar,"Range rays",func(): app.twin.show_rays=not app.twin.show_rays,true).button_pressed=true
+	btn(twin_bar,"Contacts",func(): app.twin.show_contacts=not app.twin.show_contacts,true).button_pressed=true
+	btn(twin_bar,"Kit model",func(): app.twin.model.restore_visual())
+	labels["twin_state"]=mono(twin_bar,"Awaiting telemetry",11,MUTED)
+	labels["twin_state"].tooltip_text="ToF from raw ESP32 packets, US-100 near range indicative; electronics mount locations illustrative"
+	var playback_bar:=box(center,true,3)
+	btn(playback_bar,"Capture JSONL",app.local_capture_dialog)
+	btn(playback_bar,"Replay JSONL",app.replay_dialog)
+	btn(playback_bar,"Stop local",func(): app.stop_local_session(); app.status.text="Local capture/replay stopped")
 	app.view = SubViewportContainer.new()
 	app.view.stretch = true
 	app.view.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -356,7 +365,7 @@ func connection_dialog() -> void:
 	var h := box(v,true)
 	btn(h,"Connect",func(): app.connect_live(); dialog.queue_free())
 	btn(h,"UDP",func(): app.connect_udp(); dialog.queue_free())
-	btn(h,"Disconnect",func(): app.bridge.disconnect_bridge(); app.udp.stop(); app.demo=false; dialog.queue_free())
+	btn(h,"Disconnect",func(): app.bridge.disconnect_bridge(); app.udp.stop(); app.demo=false; app.stop_local_session(); dialog.queue_free())
 	dialog.close_requested.connect(dialog.queue_free)
 	app.add_child(dialog)
 	dialog.popup_centered(Vector2i(580,160))
@@ -452,6 +461,7 @@ func refresh() -> void:
 	set_label("mag",val("mx")+" / "+val("my")+" / "+val("mz"))
 	set_label("mem",val("sram_b"," B")+" / "+val("psram_b"," B"))
 	set_label("rec","Recording: "+val("recording")+" · "+val("raw_samples")+" samples")
+	set_label("twin_state","%s · ToF %d/64"%[app.twin.source,app.twin.valid_zones if app.twin.rays_mesh.visible else 0])
 	var p: Vector3 = app.rover.position
 	var coords := "%.2f, %.2f, %.2f m"%[p.x,-p.z,p.y]
 	set_label("pose",coords)

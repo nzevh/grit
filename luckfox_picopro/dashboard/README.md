@@ -169,13 +169,23 @@ with mipmapped albedo modulation, normal, and roughness maps; no external
 assets or network access are needed. Normal maps and procedural detail are
 visual, not measurements. A graphical GPU/appearance run is still required.
 
+## Milestone 4: hardware-informed rover digital twin
+
+See [ROVER_TWIN.md](ROVER_TWIN.md) for the product-sheet model sources, measured
+versus illustrative dimensions, firmware coordinate conversion, wheel
+animation, calibrated ToF, replay format and static GLB export. The model
+ports the original web chassis, with two independently animated 48 mm MG310
+drive wheels and two passive swivel casters. Electronics placement remains
+illustrative; actual assembly CAD or measurements are needed to confirm it.
+Native controls are still monitoring-only.
+
 ## Remaining milestones
 
 - Verify pixel/layout parity and GPU performance on a real Windows/Linux display;
   bundle licensed fonts and add full chart axes and plot parity.
-- Load real rover chassis GLB/glTF (runtime loader now present), animate wheels,
-  and support OBJ/STL. PLY import currently reconstructs vertices as a grid,
-  not arbitrary imported triangle topology.
+- Verify physical chassis dimensions and electronics/sensor mounts against the
+  assembled rover; inspect actual GPU rendering. OBJ/STL import remains pending.
+  PLY import reconstructs vertices as a grid, not arbitrary imported triangle topology.
 - Benchmark hardware telemetry replay and real GPU frame times; add more
   sophisticated visibility/streaming if profiling shows a need.
 - Port NPZ recording and command service after watchdog, timeout, emergency-stop,
