@@ -896,6 +896,9 @@ const state = {
   lastDiagAt: -Infinity, lastPoseAt: -Infinity, lastTofAt: -Infinity, lastNpuAt: -Infinity,
   armConfirmed: false, reportedRunState: 0, inaMask: 0, armRequestedAt: -Infinity,
   lastAuthAt: -Infinity, bridgeAuthenticated: false, physicalLatched: true,
+  sensorDetail: null, lastSensorDetailAt: -Infinity, diagTimestamp: null,
+  accelAxes: [null,null,null], gyroAxes: [null,null,null], us100Temp: null, measuredPower: null,
+  measuredTargets: [null,null], spectrum: null, lastSpectrumAt: -Infinity,
   udpMissing: 0, udpReordered: 0, windowQueueDrops: 0, udpSendDrops: 0, uartMissing: 0, uartReordered: 0,
   missionMapped: 0, missionTiles: 0, missionId: null,
   mode2Live: true,
@@ -1333,8 +1336,26 @@ function handleBridgeMessage(d) {
         if (state.runState === 1 && !state.armConfirmed) setRunState(0);
       }
       break;
+    case 'esp32_imu_spectrum':
+      if(Array.isArray(d.amplitude_g)&&d.amplitude_g.length===129&&d.amplitude_g.every(Number.isFinite)&&Number.isFinite(d.bin_hz)&&d.bin_hz>0){
+        state.spectrum=d;state.lastSpectrumAt=performance.now();
+      }
+      break;
+    case 'esp32_sensor_detail':
+      if (Array.isArray(d.ina_signed_a) && d.ina_signed_a.length === 4 &&
+          Array.isArray(d.ina_bus_v) && d.ina_bus_v.length === 4 && Array.isArray(d.age_ms) && d.age_ms.length === 4) {
+        state.sensorDetail = d;
+        state.lastSensorDetailAt = performance.now();
+        recordSensorTrace('ina', d.ina_signed_a.map((v,i) => d.ina_online_mask & (1<<i) ? v : NaN));
+        recordSensorTrace('voltage', d.ina_bus_v.map((v,i) => d.ina_online_mask & (1<<i) ? v : NaN));
+      }
+      break;
     case 'esp32_sys_diag': {
       state.lastDiagAt = performance.now();
+      state.diagTimestamp = d.timestamp_us;
+      state.accelAxes = [d.ax,d.ay,d.az]; state.gyroAxes = [d.gx,d.gy,d.gz];
+      state.us100Temp = d.us100_temp; state.measuredPower = d.power_w;
+      state.measuredTargets = [d.v_tgt_l,d.v_tgt_r];
       // Unsigned diagnostics never authorize motion.
       state.udpMissing = Number.isFinite(d.udp_missing_estimate) ? d.udp_missing_estimate : 0;
       state.udpReordered = Number.isFinite(d.udp_reordered) ? d.udp_reordered : 0;
@@ -1363,6 +1384,10 @@ function handleBridgeMessage(d) {
       state.freeSramKb = Math.round((d.sram_b || 0) / 1024);
       state.freePsramMb = (d.psram_b || 0) / (1024 * 1024);
       pushHistories(d.ax, d.ay, d.az, state.vLinear, d.cur_ema, Math.abs(state.yawRateGz), 0.5 * (d.v_tgt_l + d.v_tgt_r));
+      recordSensorTrace('gyro', state.gyroAxes);
+      recordSensorTrace('mag', [state.magX,state.magY,state.magZ]);
+      recordSensorTrace('sonar', [state.us100Mm > 0 ? state.us100Mm : NaN]);
+      recordSensorTrace('encoder', state.vWheels.map((v,i)=> i<state.numWheels ? v : NaN));
       break;
     }
     case 'esp32_pose':
@@ -1373,9 +1398,10 @@ function handleBridgeMessage(d) {
       if (Math.abs(d.speed) > 0.01) pushTrailPoint(d.x, d.y, d.z);
       break;
     case 'esp32_tof':
+      if (!Array.isArray(d.dist_mm) || d.dist_mm.length !== 64 || !Array.isArray(d.status) || d.status.length !== 64) break;
       state.lastTofAt = performance.now();
-      if (Array.isArray(d.dist_mm)) state.tofDistsMm.set(d.dist_mm.slice(0, 64));
-      if (Array.isArray(d.status))  state.tofStatus.set(d.status.slice(0, 64));
+      state.tofDistsMm.set(d.dist_mm);
+      state.tofStatus.set(d.status);
       if (d.us100_mm !== undefined) state.us100Mm = d.us100_mm;
       break;
     case 'neuma_dual_telemetry':
@@ -1460,6 +1486,8 @@ $('#connectBridgeBtn').addEventListener('click', () => {
       $('#inpWsToken').value = "";
       state.hardwareSession = true;
       state.lastDiagAt = state.lastPoseAt = state.lastTofAt = state.lastNpuAt = -Infinity;
+      state.lastSensorDetailAt = -Infinity; state.sensorDetail = null;
+      clearSensorTraces(); state.spectrum=null;state.lastSpectrumAt=-Infinity;
       state.armConfirmed = false; resetInput();
       for (const arr of [state.histAx,state.histAy,state.histAz,state.histSpeed,state.histCurrent,state.histSteer,state.histPidTarget,state.histPidActual]) arr.fill(0);
       setDriveMode('manual');
@@ -1474,6 +1502,7 @@ $('#connectBridgeBtn').addEventListener('click', () => {
       state.wsConnected = false;
       state.bridgeAuthenticated = false;
       state.lastAuthAt = -Infinity;
+      state.lastSensorDetailAt = -Infinity; state.sensorDetail = null;
       state.liveTelemetrySeen = false;
       state.isRecording = false;
       $('#connDot').classList.remove('live', 'rec');
@@ -2141,13 +2170,154 @@ function unavailablePlot(id, message) {
   ctx.fillText(message, w / 2, h / 2); ctx.textAlign = 'left';
 }
 
-function drawSensorsView() {
-  if (state.hardwareSession && !fresh(state.lastDiagAt)) {
-    for (const id of ['#plotImuTime','#plotImuFft','#plotTofGrid','#plotCurrent','#plotPid','#plotCompassSlip']) unavailablePlot(id, 'Telemetry unavailable or stale');
-    for (const id of ['#imuRmsSub','#fftPeakSub','#tofValidSub','#inaSub','#pidSub','#magSub']) text(id, 'Unavailable');
-    return;
+// Sensor cards use measured diagnostic fields, not fabricated replacements.
+const TRACE_LENGTH=120;
+const sensorTraces=Object.fromEntries(Object.entries({gyro:3,mag:3,sonar:1,ina:4,voltage:4,encoder:4})
+  .map(([key,n])=>[key,Array.from({length:n},()=>new Float32Array(TRACE_LENGTH).fill(NaN))]));
+function clearSensorTraces() { for(const channels of Object.values(sensorTraces)) for(const arr of channels) arr.fill(NaN); }
+function recordSensorTrace(key,values) {
+  sensorTraces[key].forEach((arr,i)=>{arr.copyWithin(0,1);arr[arr.length-1]=Number.isFinite(values[i])?values[i]:NaN;});
+}
+const instrumentNodes=new Map();
+function sensorStatus(bit) {
+  if(!state.hardwareSession) return ['SIMULATED','demo',true];
+  if(!fresh(state.lastDiagAt) || !fresh(state.lastSensorDetailAt) || !state.sensorDetail) return ['UNAVAILABLE','stale',false];
+  const d=state.sensorDetail;
+  const enabled=bit===32 ? 4 : bit;
+  if(!(d.enabled_mask & enabled)) return ['DISABLED','off',false];
+  if(!(d.valid_mask & bit)) return ['NO FRESH DATA','stale',false];
+  return ['LIVE','live',true];
+}
+function inaStatus(i) {
+  if(i>=state.numWheels) return ['NOT FITTED','off',false];
+  if(!state.hardwareSession) return i===0?['SIMULATED','demo',true]:['DISABLED','off',false];
+  if(!fresh(state.lastSensorDetailAt)||!state.sensorDetail) return ['UNAVAILABLE','stale',false];
+  const d=state.sensorDetail;
+  if(!(d.ina_enabled_mask&(1<<i))) return ['DISABLED','off',false];
+  return d.ina_online_mask&(1<<i)?['LIVE','live',true]:['NO FRESH DATA','stale',false];
+}
+const fmtSensor=(v,unit='',digits=3)=>Number.isFinite(v)?v.toFixed(digits)+(unit?' '+unit:''):'—';
+function sensorRows() {
+  const demo=!state.hardwareSession;
+  const detail=state.sensorDetail;
+  const imu=sensorStatus(1),mag=sensorStatus(2),sonar=sensorStatus(4),sonarTemp=sensorStatus(32),tof=sensorStatus(8),drive=sensorStatus(16);
+  const tofOk=demo||(tof[2]&&fresh(state.lastTofAt));
+  const validRanges=tofOk?Array.from(state.tofDistsMm).filter((v,i)=>v>0&&[5,9].includes(state.tofStatus[i])):[];
+  const age=i=>detail&&detail.age_ms[i]!==4294967295?detail.age_ms[i]:null;
+  const axes=demo?[state.histAx.at(-1),state.histAy.at(-1),state.histAz.at(-1)]:state.accelAxes;
+  const gyro=demo?[null,null,state.yawRateGz]:state.gyroAxes;
+  const rows=[
+    {id:'imu',name:'ICM-42688-P',meta:'IMU · I²C0 / 0x68',status:imu,note:demo?'Hardware-twin vibration samples':'Diagnostic-averaged acceleration and bias-corrected angular rate; not a raw 2 kHz stream.',vals:[
+      ['Accel X',fmtSensor(axes[0],'g')],['Accel Y',fmtSensor(axes[1],'g')],['Accel Z',fmtSensor(axes[2],'g')],
+      ['Gyro X',fmtSensor(gyro[0],'rad/s')],['Gyro Y',fmtSensor(gyro[1],'rad/s')],['Gyro Z',fmtSensor(gyro[2],'rad/s')],
+      ['Temperature',fmtSensor(state.imuTempC,'°C',1)],['Vibration RMS',fmtSensor(state.accelRms,'g')],['FIFO overflows',String(state.imuOvf)],['Sample age',fmtSensor(age(0),'ms',0)]]},
+    {id:'mag',name:'MMC5983MA',meta:'Magnetometer · I²C1 / 0x30',status:mag,note:'Offset-corrected magnetic field; heading is not inferred from uncalibrated compass data.',vals:[
+      ['Field X',fmtSensor(state.magX,'µT',2)],['Field Y',fmtSensor(state.magY,'µT',2)],['Field Z',fmtSensor(state.magZ,'µT',2)],
+      ['Field magnitude',fmtSensor(Math.hypot(state.magX,state.magY,state.magZ),'µT',2)],['Sample age',fmtSensor(age(1),'ms',0)]]},
+    {id:'sonar',name:'US-100',meta:'Ultrasonic · UART2 / 9600',status:sonar[2]?sonar:sonarTemp[2]?['TEMP ONLY','live',true]:sonar,note:'Temperature has its own validity flag; obstacle range is independent of the ToF array.',vals:[
+      ['Distance',fmtSensor(sonar[2]&&state.us100Mm>0?state.us100Mm:null,'mm',0)],['Temperature',sonarTemp[2]?fmtSensor(state.us100Temp,'°C',0):'—'],
+      ['Range age',fmtSensor(age(2),'ms',0)],['Temp age',fmtSensor(age(3),'ms',0)]]},
+    {id:'tof',name:'VL53L8CX',meta:'ToF · SPI3 / 8 × 8',status:tofOk?tof:[tof[0]==='DISABLED'?'DISABLED':'NO FRAME','stale',false],note:'All distance and target-status values are shown in the 64-zone inspector below.',vals:[
+      ['Valid zones',validRanges.length+' / 64'],['Nearest',fmtSensor(validRanges.length?Math.min(...validRanges):null,'mm',0)],
+      ['Farthest',fmtSensor(validRanges.length?Math.max(...validRanges):null,'mm',0)],['Mean distance',fmtSensor(validRanges.length?validRanges.reduce((a,b)=>a+b,0)/validRanges.length:null,'mm',1)]]},
+    {id:'battery',name:'Battery & current summary',meta:'Derived from active INA226 readings',status:demo?['SIMULATED','demo',true]:[fresh(state.lastDiagAt)&&state.inaMask?'LIVE':'UNAVAILABLE',fresh(state.lastDiagAt)&&state.inaMask?'live':'stale',Boolean(fresh(state.lastDiagAt)&&state.inaMask)],note:'Battery and current are filtered firmware estimates; not an independent battery sensor.',vals:[
+      ['Bus voltage',fmtSensor(state.battVolts,'V',2)],['Current EMA',fmtSensor(state.currentEma,'A',3)],['Power',fmtSensor(demo?state.currentEma*state.battVolts:state.measuredPower,'W',2)],['I²C errors',String(state.i2cErr)]]},
+    {id:'pose',name:'Fused pose & slip',meta:'Derived estimator · not a discrete sensor',status:demo?['SIMULATED','demo',true]:fresh(state.lastPoseAt)?['LIVE','live',true]:['UNAVAILABLE','stale',false],note:'Wheel/IMU estimate; not absolute GPS position.',vals:[
+      ['Position X',fmtSensor(state.x,'m')],['Position Y',fmtSensor(state.y,'m')],['Position Z',fmtSensor(state.z,'m')],
+      ['Yaw',fmtSensor(state.yaw*180/Math.PI,'°',1)],['Pitch',fmtSensor(state.pitch*180/Math.PI,'°',1)],['Roll',fmtSensor(state.roll*180/Math.PI,'°',1)],['Slip score',fmtSensor(state.slipScore,'',3)]]}
+  ];
+  const names=state.numWheels===4?['Front left','Front right','Rear left','Rear right']:['Left MG310','Right MG310','Passive wheel 3','Passive wheel 4'];
+  [0,1,2,3].forEach(i=>{
+    const st=inaStatus(i),a=demo?state.inaAmps[i]:detail?.ina_signed_a?.[i],v=demo?state.battVolts:detail?.ina_bus_v?.[i];
+    rows.push({id:'ina'+i,name:'INA226 · '+names[i],meta:'I²C1 / 0x'+[40,41,44,45][i],status:st,note:'Signed current, individual bus voltage and derived instantaneous power.',vals:[['Current',fmtSensor(a,'A')],['Bus voltage',fmtSensor(v,'V',3)],['Power',fmtSensor(Number.isFinite(a)&&Number.isFinite(v)?a*v:null,'W',3)]]});
+    const stDrive=i>=state.numWheels?['PASSIVE','off',false]:drive;
+    rows.push({id:'enc'+i,name:'Encoder · '+names[i],meta:'MG310 quadrature / PCNT',status:stDrive,note:i>=state.numWheels?'Passive wheel: no motor feedback configured.':'PCNT total, measured velocity and applied motor duty.',vals:[
+      ['Encoder count',String(state.pcntTotal[i])],['Velocity',fmtSensor(state.vWheels[i],'m/s')],['PWM',fmtSensor(state.pwmPct[i],'%',0)],['Target',fmtSensor(demo?(i%2?state.cmdVRight:state.cmdVLeft):state.measuredTargets[i%2],'m/s')]]});
+  });
+  return rows;
+}
+let selectedZone=0;
+const zoneNodes=[];
+for(let i=0;i<64;i++){
+  const el=document.createElement('button');el.className='sensor-zone';el.type='button';el.setAttribute('aria-pressed',String(i===0));el.innerHTML='<strong>—</strong><span>Z'+String(i+1).padStart(2,'0')+'</span>';
+  el.addEventListener('click',()=>{selectedZone=i;renderSensorInventory();});$('#sensorZones').append(el);zoneNodes.push(el);
+}
+function renderSensorInventory() {
+  const demo=!state.hardwareSession;
+  const ageText=v=>demo?'Simulated':Number.isFinite(v)?Math.round(Math.max(0,performance.now()-v))+' ms':'Unavailable';
+  text('#sensorSource',demo?'SIMULATED':fresh(state.lastDiagAt)?'MEASURED TELEMETRY':'TELEMETRY STALE');
+  text('#sensorFeed',demo?'Hardware twin':state.wsConnected?'ESP32 diagnostics':'Disconnected');
+  text('#sensorDiagAge',ageText(state.lastDiagAt));text('#sensorDetailAge',ageText(state.lastSensorDetailAt));text('#sensorTofAge',ageText(state.lastTofAt));
+  for(const row of sensorRows()){
+    let node=instrumentNodes.get(row.id);
+    if(!node){
+      node=document.createElement('article');node.className='instrument';
+      node.innerHTML='<div class="instrument-head"><div><h4></h4><div class="instrument-meta"></div></div><span class="instrument-status"></span></div><div class="instrument-values"></div><div class="instrument-note"></div>';
+      node.querySelector('h4').textContent=row.name;
+      node.querySelector('.instrument-meta').textContent=row.meta;
+      node.querySelector('.instrument-note').textContent=row.note;
+      for(const [label] of row.vals){const item=document.createElement('div');item.className='instrument-value';const span=document.createElement('span');span.textContent=label;item.append(span,document.createElement('strong'));node.querySelector('.instrument-values').append(item);}
+      $('#sensorInventory').append(node);instrumentNodes.set(row.id,node);
+    }
+    node.querySelector('h4').textContent=row.name;
+    node.querySelector('.instrument-note').textContent=row.note;
+    const status=node.querySelector('.instrument-status');status.textContent=row.status[0];status.dataset.tone=row.status[1];
+    node.querySelectorAll('.instrument-value strong').forEach((el,i)=>el.textContent=row.status[2]?row.vals[i][1]:'—');
   }
-  { // Accel
+  const hasTof=demo||(sensorStatus(8)[2]&&fresh(state.lastTofAt));
+  let count=0;
+  zoneNodes.forEach((el,i)=>{
+    const valid=hasTof&&[5,9].includes(state.tofStatus[i])&&state.tofDistsMm[i]>0;
+    if(valid)count++;
+    el.dataset.valid=String(valid);el.setAttribute('aria-pressed',String(i===selectedZone));
+    el.querySelector('strong').textContent=valid?String(state.tofDistsMm[i]):'—';
+    el.querySelector('span').textContent='Z'+String(i+1).padStart(2,'0')+(hasTof?' · S'+state.tofStatus[i]:'');
+    el.setAttribute('aria-label','Zone '+(i+1)+(hasTof?', status '+state.tofStatus[i]+', '+(valid?state.tofDistsMm[i]+' mm':'invalid'):', unavailable'));
+  });
+  text('#sensorTofSummary',hasTof?count+' of 64 valid zones':'No fresh ToF frame');
+  text('#sensorZoneDetail','Zone '+(selectedZone+1)+' · row '+(Math.floor(selectedZone/8)+1)+' · column '+(selectedZone%8+1)+(hasTof?' · raw status '+state.tofStatus[selectedZone]+' · raw distance '+state.tofDistsMm[selectedZone]+' mm':' · unavailable'));
+}
+function drawSensorTraces(){
+  const demo=!state.hardwareSession;
+  if(demo){
+    recordSensorTrace('gyro',[NaN,NaN,state.yawRateGz]);recordSensorTrace('mag',[state.magX,state.magY,state.magZ]);
+    recordSensorTrace('sonar',[state.us100Mm]);recordSensorTrace('ina',[state.inaAmps[0],NaN,NaN,NaN]);recordSensorTrace('voltage',[state.battVolts,NaN,NaN,NaN]);recordSensorTrace('encoder',state.vWheels.map((v,i)=>i<state.numWheels?v:NaN));
+  }
+  const colors=[CH.a,CH.b,CH.c,CH.d];
+  for(const [id,key,labels,available] of [['#plotGyroAxes','gyro',['X','Y','Z'],sensorStatus(1)[2]],['#plotMagAxes','mag',['X','Y','Z'],sensorStatus(2)[2]],['#plotSonarRange','sonar',['Range'],sensorStatus(4)[2]],['#plotInaChannels','ina',['L','R','RL','RR'],[0,1,2,3].some(i=>inaStatus(i)[2])],['#plotInaVoltage','voltage',['L','R','RL','RR'],[0,1,2,3].some(i=>inaStatus(i)[2])],['#plotEncoderChannels','encoder',['L','R','RL','RR'],sensorStatus(16)[2]]]){
+    if(!available){unavailablePlot(id,'No fresh measured data');continue;}
+    const channels=sensorTraces[key],values=channels.flatMap(a=>Array.from(a).filter(Number.isFinite));
+    if(!values.length){unavailablePlot(id,'Awaiting samples');continue;}
+    const {ctx,w,h}=prepCanvas($(id));drawGridLines(ctx,w,h);
+    const min=Math.min(0,...values),max=Math.max(0,...values),span=Math.max(max-min,0.01);
+    ctx.fillStyle=CH.text;ctx.fillText(max.toFixed(2),4,12);ctx.fillText(min.toFixed(2),4,h-4);
+    channels.forEach((a,i)=>{ctx.strokeStyle=colors[i];ctx.lineWidth=1.5;ctx.beginPath();let started=false;
+      a.forEach((v,j)=>{if(!Number.isFinite(v)){started=false;return;}const x=36+j/(a.length-1)*(w-40),y=18+(max-v)/span*(h-32);if(started)ctx.lineTo(x,y);else ctx.moveTo(x,y);started=true;});ctx.stroke();ctx.fillStyle=colors[i];ctx.fillText(labels[i],40+i*39,12);});
+  }
+}
+$('#sensorExportBtn').addEventListener('click',()=>{
+  const lines=[['source','instrument','status','field','value']];
+  for(const row of sensorRows()) for(const [field,value] of row.vals) lines.push([state.hardwareSession?'measured':'simulated',row.name,row.status[0],field,row.status[2]?value:'']);
+  const hasTof=!state.hardwareSession||(sensorStatus(8)[2]&&fresh(state.lastTofAt));
+  if(hasTof) for(let i=0;i<64;i++) lines.push([state.hardwareSession?'measured':'simulated','VL53L8CX','raw zone',String(i+1)+' distance mm',state.tofDistsMm[i]], [state.hardwareSession?'measured':'simulated','VL53L8CX','raw zone',String(i+1)+' status',state.tofStatus[i]]);
+  const csv=lines.map(row=>row.map(v=>'"'+String(v).replaceAll('"','""')+'"').join(',')).join('\n');
+  download(new Blob([csv],{type:'text/csv'}),'neuma-sensors-'+new Date().toISOString().replaceAll(':','-')+'.csv');
+});
+
+function drawSensorsView() {
+  renderSensorInventory();
+  drawSensorTraces();
+  const diagAvailable = !state.hardwareSession || fresh(state.lastDiagAt);
+  if (!diagAvailable) {
+    for (const id of ['#plotImuTime','#plotImuFft','#plotCurrent','#plotPid','#plotCompassSlip']) unavailablePlot(id, 'Telemetry unavailable or stale');
+    for (const id of ['#imuRmsSub','#fftPeakSub','#inaSub','#pidSub','#magSub']) text(id, 'Unavailable');
+  }
+  if(diagAvailable && state.hardwareSession){
+    if(!sensorStatus(1)[2]){unavailablePlot('#plotImuTime','IMU unavailable');text('#imuRmsSub','Unavailable');}
+    if(!state.inaMask){unavailablePlot('#plotCurrent','Power sensor unavailable');text('#inaSub','Unavailable');}
+    if(!sensorStatus(16)[2]){unavailablePlot('#plotPid','Drive feedback unavailable');text('#pidSub','Unavailable');}
+  }
+  if (diagAvailable && sensorStatus(1)[2]) { // Accel
     const { ctx, w, h } = prepCanvas($('#plotImuTime'));
     drawGridLines(ctx, w, h);
     $('#imuRmsSub').textContent = `RMS ${state.accelRms.toFixed(3)} g · ${state.imuTempC.toFixed(1)}°C`;
@@ -2156,12 +2326,21 @@ function drawSensorsView() {
       ctx.fillStyle = col; ctx.fillText(lbl, 10 + i * 36, 16);
     });
   }
-  { // FFT
+  if (diagAvailable) { // FFT
     const { ctx, w, h } = prepCanvas($('#plotImuFft'));
     drawGridLines(ctx, w, h);
     if (state.hardwareSession) {
-      unavailablePlot('#plotImuFft', 'Raw 2 kHz FFT not streamed');
-      $('#fftPeakSub').textContent = 'Unavailable';
+      if(!fresh(state.lastSpectrumAt)||!state.spectrum){
+        unavailablePlot('#plotImuFft', 'Raw 2 kHz FFT available in Mode 1 RUN');
+        $('#fftPeakSub').textContent = 'Awaiting raw capture';
+      } else {
+        const {amplitude_g:a,bin_hz:bin}=state.spectrum;
+        const peak=Math.max(...a.slice(1)), idx=a.indexOf(peak,1);
+        $('#fftPeakSub').textContent=(idx*bin).toFixed(1)+' Hz · measured';
+        const bw=(w-24)/a.length,scale=Math.max(peak,0.00001);
+        ctx.fillStyle=CH.a; a.forEach((v,i)=>{const bh=Math.min(1,v/scale)*(h-34);ctx.fillRect(12+i*bw,h-18-bh,Math.max(1,bw-1),bh);});
+        ctx.fillStyle=CH.text;ctx.fillText('0 Hz',10,h-4);ctx.fillText('500 Hz',w/2-22,h-4);ctx.fillText('1000 Hz',w-53,h-4);
+      }
     } else {
     const surf = CLASSES[state.npuClass] || CLASSES[0];
     $('#fftPeakSub').textContent = `Peak ~${surf.freq} Hz`;
@@ -2179,7 +2358,7 @@ function drawSensorsView() {
     ctx.fillText('500 Hz', w - 52, h - 6);
     }
   }
-  if (state.hardwareSession && !fresh(state.lastTofAt)) {
+  if (state.hardwareSession && (!fresh(state.lastTofAt) || !sensorStatus(8)[2])) {
     unavailablePlot('#plotTofGrid', 'ToF frame unavailable'); text('#tofValidSub', 'Unavailable');
   } else { // ToF
     const { ctx, w, h } = prepCanvas($('#plotTofGrid'));
@@ -2191,29 +2370,29 @@ function drawSensorsView() {
         const i = r * 8 + c, d = state.tofDistsMm[i], st = state.tofStatus[i];
         if (st === 5 || st === 9) valid++;
         const norm = clamp((d - 120) / 600, 0, 1);
-        ctx.fillStyle = st === 5 ? `rgba(77,179,128,${0.2 + 0.6 * (1 - norm)})` : 'rgba(251,191,36,0.4)';
+        ctx.fillStyle = (st === 5 || st === 9) ? `rgba(77,179,128,${0.2 + 0.6 * (1 - norm)})` : '#242825';
         ctx.fillRect(8 + c * cw + 1, 8 + r * ch + 1, cw - 2, ch - 2);
         ctx.fillStyle = '#fff';
-        ctx.fillText(`${d}`, 8 + c * cw + cw * 0.5, 8 + r * ch + ch * 0.62);
+        ctx.fillText((st === 5 || st === 9) ? `${d}` : "—", 8 + c * cw + cw * 0.5, 8 + r * ch + ch * 0.62);
       }
     }
     ctx.textAlign = 'left';
     $('#tofValidSub').textContent = `${valid}/64 valid`;
   }
-  { // Current
+  if (diagAvailable && (!state.hardwareSession || state.inaMask)) { // Current
     const { ctx, w, h } = prepCanvas($('#plotCurrent'));
     drawGridLines(ctx, w, h);
     $('#inaSub').textContent = `${state.currentEma.toFixed(2)} A · ${(state.currentEma * state.battVolts).toFixed(2)} W`;
     drawLine(ctx, state.histCurrent, w, h - 16, (h - 32) / 3.0, CH.c, 1.8);
   }
-  { // PID
+  if (diagAvailable && sensorStatus(16)[2]) { // PID
     const { ctx, w, h } = prepCanvas($('#plotPid'));
     drawGridLines(ctx, w, h);
     $('#pidSub').textContent = `vL ${state.vLeft.toFixed(2)} vR ${state.vRight.toFixed(2)} · PWM ${state.pwmPct[0]}/${state.pwmPct[1]}%`;
     drawLine(ctx, state.histPidTarget, w, h * 0.72, (h * 0.58) / 0.9, CH.dim.replace('0.14', '0.55'));
     drawLine(ctx, state.histPidActual, w, h * 0.72, (h * 0.58) / 0.9, CH.a, 1.8);
   }
-  { // Compass
+  if (diagAvailable && (!state.hardwareSession || fresh(state.lastPoseAt))) { // Compass
     const { ctx, w, h } = prepCanvas($('#plotCompassSlip'));
     const deg = (((state.yaw * 180) / Math.PI) % 360 + 360) % 360;
     $('#magSub').textContent = `ψ ${deg.toFixed(0)}° · ωz ${state.yawRateGz.toFixed(2)} · US ${(state.us100Mm / 10).toFixed(0)} cm`;
@@ -2233,7 +2412,7 @@ function drawSensorsView() {
     ctx.fillStyle = CH.dim; ctx.fillRect(bx, cy + 36, bw, 11);
     ctx.fillStyle = state.us100Mm < 450 ? CH.d : CH.a;
     ctx.fillRect(bx, cy + 36, bw * Math.min(1, state.us100Mm / 2500), 11);
-  }
+  } else if (diagAvailable) { unavailablePlot('#plotCompassSlip','Pose unavailable'); text('#magSub','Pose unavailable'); }
 }
 
 function drawNpuProbabilities() {

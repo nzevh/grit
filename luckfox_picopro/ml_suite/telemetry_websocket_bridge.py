@@ -43,6 +43,7 @@ MSG_POSE     = 0x02  # 40 B
 MSG_TOF      = 0x03  # 203 B
 MSG_SYS_DIAG = 0x06  # 196 B (2WD/4WD ZK-BM1 + 4x R002 INA226)
 MSG_CMD_CHALLENGE = 0x08
+MSG_SENSOR_DETAIL = 0x09
 MSG_IMU_RAW  = 0x07  # 412 B (32 x int16 triaxial accel + gyro @ 2 kHz)
 
 ACCEL_SCALE_G     = 16.0 / 32768.0
@@ -51,6 +52,8 @@ GYRO_SCALE_RAD_S  = (2000.0 / 32768.0) * (np.pi / 180.0)
 STRUCT_POSE     = struct.Struct("<Q8f")
 STRUCT_TOF      = struct.Struct("<Q64H64BHb")
 STRUCT_SYS_DIAG = struct.Struct("<QBBBBf4fff4i4fff4f3f3fff3f4fHbB9I")
+STRUCT_SENSOR_DETAIL = struct.Struct("<QBBBB8f4I")
+assert STRUCT_SENSOR_DETAIL.size == 60
 STRUCT_IMU_HDR  = struct.Struct("<QHBBffff")   # 28 B header + 32*12 B = 412 B
 STRUCT_IMU_SMP  = struct.Struct("<6h")
 
@@ -441,6 +444,9 @@ async def udp_rx_loop():
     last_seq = None
     gap_count = 0
     reordered_count = 0
+    fft_samples = []
+    fft_next_ts = None
+    last_fft_push = 0.0
     while True:
         # 1. Drain ESP32-S3 UDP packets
         for _ in range(32):
@@ -472,8 +478,34 @@ async def udp_rx_loop():
                     await broadcast({"type": "motion_auth", "version": 2, "authenticated": True,
                                      "run_state": REPORTED_RUN_STATE, "physical_latched": PHYSICAL_LATCHED,
                                      "arm_confirmed": ARM_CONFIRMED})
+            elif msg_type == MSG_SENSOR_DETAIL and len(payload) == STRUCT_SENSOR_DETAIL.size:
+                v = STRUCT_SENSOR_DETAIL.unpack(payload)
+                if all(math.isfinite(x) for x in v[5:13]):
+                    await broadcast({"type": "esp32_sensor_detail", "timestamp_us": v[0],
+                                     "enabled_mask": v[1], "valid_mask": v[2], "ina_enabled_mask": v[3],
+                                     "ina_online_mask": v[4], "ina_signed_a": list(v[5:9]),
+                                     "ina_bus_v": list(v[9:13]), "age_ms": list(v[13:17])})
             elif msg_type == MSG_IMU_RAW and len(payload) == 412:
                 RECORDER.append_imu_batch(payload, CMD_STATE["v_left"], CMD_STATE["v_right"], REPORTED_RUN_STATE if telemetry_fresh(time.monotonic()) else 0)
+                ts, dt_us, count, *_ = STRUCT_IMU_HDR.unpack_from(payload)
+                if dt_us == 500 and 1 <= count <= 32:
+                    if fft_next_ts != ts:
+                        fft_samples.clear()
+                    fft_next_ts = ts + count * dt_us
+                    for i in range(count):
+                        sample = STRUCT_IMU_SMP.unpack_from(payload, STRUCT_IMU_HDR.size + i * STRUCT_IMU_SMP.size)
+                        fft_samples.append(sample[:3])
+                    fft_samples = fft_samples[-256:]
+                    now = time.monotonic()
+                    if len(fft_samples) == 256 and now - last_fft_push >= 0.2:
+                        values = np.asarray(fft_samples, dtype=np.float64) * ACCEL_SCALE_G
+                        values -= values.mean(axis=0)
+                        win = np.hanning(256)
+                        spec = 2.0 * np.abs(np.fft.rfft(values * win[:, None], axis=0)) / win.sum()
+                        amplitude = np.linalg.norm(spec, axis=1)
+                        await broadcast({"type": "esp32_imu_spectrum", "timestamp_us": ts,
+                                         "bin_hz": 2000.0 / 256, "amplitude_g": amplitude.tolist()})
+                        last_fft_push = now
             elif msg_type == MSG_POSE and len(payload) == 40:
                 ts, x, y, z, yaw, pitch, roll, spd, slip = STRUCT_POSE.unpack(payload)
                 if not all(map(math.isfinite, (x, y, z, yaw, pitch, roll, spd, slip))):

@@ -40,20 +40,20 @@
           </div>
           <div class="brand-text">
             <span class="brand-name">NEUMA</span>
-            <span class="brand-sub">ESP32-S3 &times; RV1106</span>
+            <span class="brand-sub">MISSION CONTROL</span>
           </div>
         </div>
         <button class="status-pill" id="openConnModalBtn" title="Configure WebSocket bridge">
           <span class="status-dot" id="connDot"></span>
-          <span id="connText">HARDWARE TWIN · SIMULATED</span>
+          <span id="connText">HARDWARE TWIN · SIMULATED</span><svg class="connection-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor"><path d="m4 6 4 4 4-4"/></svg>
         </button>
       </div>
 
       <nav class="nav-tabs" role="tablist" aria-label="Workspaces">
-        <button class="nav-tab active" data-ws="view-map" role="tab" aria-selected="true">3D Map <kbd>1</kbd></button>
-        <button class="nav-tab" data-ws="view-sensors" role="tab" aria-selected="false">Sensors <kbd>2</kbd></button>
-        <button class="nav-tab" data-ws="view-npu" role="tab" aria-selected="false">NPU &amp; UART <kbd>3</kbd></button>
-        <button class="nav-tab" data-ws="view-eval" role="tab" aria-selected="false">Experiments <kbd>4</kbd></button>
+        <button class="nav-tab active" data-ws="view-map" role="tab" aria-selected="true"><svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="m2 6 6-3 6 3-6 3zM2 9l6 3 6-3M2 12l6 3 6-3"/></svg><span>3D Map</span> <kbd>1</kbd></button>
+        <button class="nav-tab" data-ws="view-sensors" role="tab" aria-selected="false"><svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M1 8h3l2-5 3 10 2-5h4"/></svg><span>Sensors</span> <kbd>2</kbd></button>
+        <button class="nav-tab" data-ws="view-npu" role="tab" aria-selected="false"><svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1"/><path d="M6 1v3m4-3v3M6 12v3m4-3v3M1 6h3m-3 4h3m8-4h3m-3 4h3"/></svg><span>NPU &amp; UART</span> <kbd>3</kbd></button>
+        <button class="nav-tab" data-ws="view-eval" role="tab" aria-selected="false"><svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M6 2h4M7 2v5l-4 6q-1 1 1 1h8q2 0 1-1l-4-6V2M5 10h6"/></svg><span>Experiments</span> <kbd>4</kbd></button>
       </nav>
 
       <div class="topbar-right">
@@ -68,13 +68,15 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="15" x2="21" y2="15"/></svg>
           </button>
         </div>
-        <button class="global-stop" id="globalStopBtn" title="Request software stop — physical E-stop remains independent">STOP</button>
-        <button class="btn-ghost" id="clearMapBtn">Clear</button>
-        <button class="btn-ghost" id="exportPlyBtn">Export mesh .PLY</button>
+        <div class="topbar-map-actions" aria-label="Map files">
+        <button class="btn-ghost" id="clearMapBtn" title="Clear displayed map">Clear map</button>
+        <button class="btn-ghost" id="exportPlyBtn">Export PLY</button>
         <label class="btn-ghost" for="modelInput" title="Load rover model (.glb, .obj, .stl)">Rover model</label>
         <input type="file" id="modelInput" accept=".glb,.gltf,.obj,.stl" hidden />
-        <label class="btn-solid" for="plyInput">Load .PLY</label>
+        <label class="btn-solid" for="plyInput">Import PLY</label>
         <input type="file" id="plyInput" accept=".ply" hidden />
+        </div>
+        <button class="global-stop" id="globalStopBtn" title="Request software stop — physical E-stop remains independent"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1"/></svg> STOP</button>
       </div>
     </header>
 
@@ -285,14 +287,40 @@
 
       <!-- VIEW 2: SENSORS -->
       <section class="workspace ws-page" id="view-sensors">
-        <header class="page-head"><span class="eyebrow">Telemetry</span><h2>Sensors &amp; DSP</h2></header>
-        <div class="bento-grid bento-3x2">
-          <article class="card plot-card"><div class="card-header"><h3>Accel (5 Hz HPF)</h3><span class="badge" id="imuRmsSub">RMS 0.062 g</span></div><div class="canvas-wrap"><canvas class="plot-canvas" id="plotImuTime"></canvas></div></article>
-          <article class="card plot-card"><div class="card-header"><h3>Vibration FFT</h3><span class="badge" id="fftPeakSub">Peak ~45 Hz</span></div><div class="canvas-wrap"><canvas class="plot-canvas" id="plotImuFft"></canvas></div></article>
+        <header class="page-head sensor-page-head">
+          <div><span class="eyebrow">Telemetry / Device inventory</span><h2>Sensor observatory</h2><p>Individual instruments, measured channels and synchronized diagnostics.</p></div>
+          <div class="sensor-page-actions"><span class="sensor-source" id="sensorSource">SIMULATED</span><button class="btn-ghost" id="sensorExportBtn">Export snapshot .CSV</button></div>
+        </header>
+        <div class="sensor-scroll">
+          <section class="sensor-summary" aria-label="Sensor status">
+            <div><span>Data source</span><strong id="sensorFeed">Hardware twin</strong></div>
+            <div><span>Diagnostics age</span><strong id="sensorDiagAge">—</strong></div>
+            <div><span>Sensor detail age</span><strong id="sensorDetailAge">—</strong></div>
+            <div><span>ToF frame age</span><strong id="sensorTofAge">—</strong></div>
+          </section>
+          <div class="sensor-section-heading"><h3>Individual instruments</h3><span>Live availability and engineering units</span></div>
+          <div class="sensor-inventory" id="sensorInventory"></div>
+          <div class="sensor-section-heading"><h3>Range array · 64 zones</h3><span>Distance in millimetres / raw target status</span></div>
+          <article class="card sensor-zone-card">
+            <div class="sensor-zone-toolbar"><span id="sensorTofSummary">Awaiting frame</span><span>Click a zone to inspect its status</span></div>
+            <div class="sensor-zone-grid" id="sensorZones" aria-label="8 by 8 ToF zones"></div>
+            <div class="sensor-zone-detail" id="sensorZoneDetail">Select a zone</div>
+          </article>
+          <div class="sensor-section-heading"><h3>Signal analysis &amp; control feedback</h3><span>Existing plots and additional instrument traces</span></div>
+          <div class="bento-grid bento-3x2 sensor-plots">
+          <article class="card plot-card"><div class="card-header"><h3>Acceleration · XYZ</h3><span class="badge" id="imuRmsSub">RMS 0.062 g</span></div><div class="canvas-wrap"><canvas class="plot-canvas" id="plotImuTime"></canvas></div></article>
+          <article class="card plot-card"><div class="card-header"><h3>Vibration FFT · raw capture</h3><span class="badge" id="fftPeakSub">Peak ~45 Hz</span></div><div class="canvas-wrap"><canvas class="plot-canvas" id="plotImuFft"></canvas></div></article>
           <article class="card plot-card"><div class="card-header"><h3>ToF 8&times;8 depth (mm)</h3><span class="badge" id="tofValidSub">64/64 valid</span></div><div class="canvas-wrap"><canvas class="plot-canvas" id="plotTofGrid"></canvas></div></article>
           <article class="card plot-card"><div class="card-header"><h3>Current &amp; power</h3><span class="badge" id="inaSub">0.36 A</span></div><div class="canvas-wrap"><canvas class="plot-canvas" id="plotCurrent"></canvas></div></article>
           <article class="card plot-card"><div class="card-header"><h3>PID velocity tracking</h3><span class="badge" id="pidSub">vL 0.35 vR 0.35</span></div><div class="canvas-wrap"><canvas class="plot-canvas" id="plotPid"></canvas></div></article>
           <article class="card plot-card"><div class="card-header"><h3>Heading, &omega;z &amp; US-100</h3><span class="badge" id="magSub">&psi; 0&deg;</span></div><div class="canvas-wrap"><canvas class="plot-canvas" id="plotCompassSlip"></canvas></div></article>
+          <article class="card plot-card"><div class="card-header"><h3>Gyroscope · XYZ</h3><span class="badge">rad/s</span></div><div class="canvas-wrap"><canvas class="plot-canvas" id="plotGyroAxes"></canvas></div></article>
+          <article class="card plot-card"><div class="card-header"><h3>Magnetometer · XYZ</h3><span class="badge">µT</span></div><div class="canvas-wrap"><canvas class="plot-canvas" id="plotMagAxes"></canvas></div></article>
+          <article class="card plot-card"><div class="card-header"><h3>US-100 range</h3><span class="badge">mm</span></div><div class="canvas-wrap"><canvas class="plot-canvas" id="plotSonarRange"></canvas></div></article>
+          <article class="card plot-card"><div class="card-header"><h3>INA226 current · per channel</h3><span class="badge">A</span></div><div class="canvas-wrap"><canvas class="plot-canvas" id="plotInaChannels"></canvas></div></article>
+          <article class="card plot-card"><div class="card-header"><h3>Encoder velocities</h3><span class="badge">m/s</span></div><div class="canvas-wrap"><canvas class="plot-canvas" id="plotEncoderChannels"></canvas></div></article>
+          <article class="card plot-card"><div class="card-header"><h3>Bus voltage · per channel</h3><span class="badge">V</span></div><div class="canvas-wrap"><canvas class="plot-canvas" id="plotInaVoltage"></canvas></div></article>
+          </div>
         </div>
       </section>
 

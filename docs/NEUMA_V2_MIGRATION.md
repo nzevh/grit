@@ -104,3 +104,17 @@ gear ratio, actual wheel diameter/track, sensor mounting offsets, stationary gyr
 bias and pitch/roll convention; then tune PI gains and noise covariances using
 recorded straight, turning and inclined segments. Adaptive motor tuning and
 automatic loop optimization should remain disabled until these data exist.
+
+## Sensor observatory
+
+The dashboard's Sensors workspace retains the original plots and adds separate
+instrument cards, per-channel histories, a 64-zone distance/status inspector and
+a CSV snapshot export. Additive UDP type 0x09 (`<QBBBB8f4I`, 60 bytes) provides
+sensor enable/valid flags, individual signed INA226 current and bus voltage, and
+sample ages for the IMU, magnetometer and ultrasonic readings. It does not modify
+the authenticated command protocol or the existing SYS_DIAG payload. ToF frames
+are forwarded to the monitoring UDP endpoint in both operating modes, including
+while paused. Live accelerometer and gyro traces use diagnostic averages; the
+bridge computes a real 256-sample FFT from contiguous raw 2 kHz batches during
+Mode 1 RUN. No raw FFT is fabricated in live mapping mode. Disabled or stale
+channels are indicated rather than presented as measured zero values.

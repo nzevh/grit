@@ -18,7 +18,8 @@ enum class MsgType : uint8_t {
     STATUS   = 0x05,
     SYS_DIAG = 0x06,
     IMU_RAW  = 0x07,
-    CMD_CHALLENGE = 0x08 // UDP only
+    CMD_CHALLENGE = 0x08, // UDP only
+    SENSOR_DETAIL = 0x09  // UDP only, additive diagnostics
 };
 
 #pragma pack(push, 1)
@@ -29,6 +30,19 @@ struct TofPayload {
     uint16_t us100_mm;
     int8_t   us100_temp_c;
 };
+
+// Additive sensor diagnostics; existing SYS_DIAG remains unchanged.
+struct SensorDetailPayload {
+    uint64_t timestamp_us;
+    uint8_t enabled_mask; // bits: IMU, magnetometer, US-100, ToF, drive
+    uint8_t valid_mask;   // same bits, plus bit5 = US-100 temperature
+    uint8_t ina_enabled_mask;
+    uint8_t ina_online_mask;
+    float ina_signed_a[4];
+    float ina_bus_v[4];
+    uint32_t age_ms[4];  // IMU, magnetometer, US distance, US temperature; UINT32_MAX = never
+};
+static_assert(sizeof(SensorDetailPayload) == 60);
 
 struct ClassPayload {
     uint64_t window_timestamp_us;

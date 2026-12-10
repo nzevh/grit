@@ -94,6 +94,9 @@ static std::atomic<float>    g_latest_v_left{0.0f};
 static std::atomic<float>    g_latest_v_right{0.0f};
 static std::atomic<float>    g_latest_speed_m_s{0.0f};
 static std::atomic<float>    g_latest_ina_amps[4]{};
+static std::atomic<float>    g_latest_ina_signed_a[4]{}, g_latest_ina_bus_v[4]{};
+static std::atomic<uint64_t> g_latest_mag_ts_us{0}, g_latest_us100_temp_ts_us{0}, g_latest_tof_ts_us{0}, g_latest_ina_poll_us{0};
+static std::atomic<bool> g_drive_feedback_valid{false};
 static std::atomic<uint8_t>  g_ina_online_mask{0};
 static std::atomic<float>    g_latest_current_ema_a{0.0f};
 static std::atomic<float>    g_latest_battery_v{0.0f};
@@ -350,6 +353,7 @@ static void control_and_pose_task(void* arg) {
         const bool motors_enabled = safety.enabled() && !cfg::kBenchTestNoMotors;
         DriveTelemetry telem{};
         g_drive.updatePid(dt_ctrl_s, motors_enabled, telem);
+        g_drive_feedback_valid.store(g_drive.healthy());
         if (!g_drive.healthy()) {
             safety.disarm();
             g_run_state.store(safety.state());
@@ -441,6 +445,8 @@ static void i2c_housekeeping_task(void* arg) {
                     online_mask |= static_cast<uint8_t>(1u << i);
                     const float abs_a = std::fabs(amps);
                     g_latest_ina_amps[i].store(abs_a, std::memory_order_relaxed);
+                    g_latest_ina_signed_a[i].store(amps);
+                    g_latest_ina_bus_v[i].store(volts);
                     total_i += abs_a;
                     if (volts > best_v) best_v = volts;
                     ok_reads++;
@@ -450,6 +456,7 @@ static void i2c_housekeeping_task(void* arg) {
                 }
             }
             g_ina_online_mask.store(online_mask, std::memory_order_relaxed);
+            g_latest_ina_poll_us.store(static_cast<uint64_t>(esp_timer_get_time()));
 
             if (ok_reads > 0) {
                 current_ema = cfg::kCurrentEmaAlpha * total_i + (1.0f - cfg::kCurrentEmaAlpha) * current_ema;
@@ -486,10 +493,11 @@ static void i2c_housekeeping_task(void* arg) {
 
             if (cfg::kEnableMagnetometer && g_boot_mag_ok) {
                 float mx = 0.0f, my = 0.0f, mz = 0.0f;
-                if (g_mag.readMagUt(mx, my, mz) == ESP_OK) {
+                if (g_mag.readMagUt(mx, my, mz) == ESP_OK && std::isfinite(mx) && std::isfinite(my) && std::isfinite(mz)) {
                     g_latest_mag_x.store(mx - g_calib.mag_offset_ut[0], std::memory_order_relaxed);
                     g_latest_mag_y.store(my - g_calib.mag_offset_ut[1], std::memory_order_relaxed);
                     g_latest_mag_z.store(mz - g_calib.mag_offset_ut[2], std::memory_order_relaxed);
+                    g_latest_mag_ts_us.store(static_cast<uint64_t>(esp_timer_get_time()));
                 }
             }
         }
@@ -517,6 +525,7 @@ static void us100_task(void* arg) {
                 int8_t temp_c = 25;
                 if (g_us100.readTemperatureC(temp_c, 25) == ESP_OK) {
                     g_latest_us100_temp_c.store(temp_c, std::memory_order_relaxed);
+                    g_latest_us100_temp_ts_us.store(static_cast<uint64_t>(esp_timer_get_time()));
                 }
             }
         }
@@ -572,8 +581,9 @@ static void tof_task(void* arg) {
                 const uint64_t frame_ts_us = static_cast<uint64_t>(esp_timer_get_time());
                 if (vl53l8cx_get_ranging_data(tof_dev, tof_results) == VL53L8CX_STATUS_OK) {
                     s_tof_pkt.timestamp_us = frame_ts_us;
+                    g_latest_tof_ts_us.store(frame_ts_us);
                     for (int i = 0; i < 64; ++i) {
-                        s_tof_pkt.dist_mm[i] = static_cast<uint16_t>(tof_results->distance_mm[i]);
+                        s_tof_pkt.dist_mm[i] = static_cast<uint16_t>(std::max<int>(0, tof_results->distance_mm[i]));
                         s_tof_pkt.status[i]  = tof_results->target_status[i];
                     }
                     const uint64_t us_ts = g_latest_us100_ts_us.load();
@@ -646,9 +656,9 @@ static void comms_and_telemetry_task(void* arg) {
         while (xQueueReceive(g_tof_queue, &s_comms_tof, 0) == pdTRUE) {
             if (live_mode) {
                 g_link.sendPacket(MsgType::TOF, &s_comms_tof, sizeof(s_comms_tof));
-            } else if (is_running) {
-                g_udp.sendTelemetryFrame(MsgType::TOF, surf_id, &s_comms_tof, sizeof(s_comms_tof));
             }
+            // Sensor inspection also works while paused or in live mapping mode.
+            g_udp.sendTelemetryFrame(MsgType::TOF, surf_id, &s_comms_tof, sizeof(s_comms_tof));
         }
 
         uint32_t true_rtt_us = 0;
@@ -718,6 +728,32 @@ static void comms_and_telemetry_task(void* arg) {
 
             g_udp.sendCommandChallenge(s_comms_diag.timestamp_us, s_comms_diag.run_state, g_hw_estop_latched.load());
             g_udp.sendTelemetryFrame(MsgType::SYS_DIAG, surf_id, &s_comms_diag, sizeof(s_comms_diag));
+            SensorDetailPayload detail{};
+            detail.timestamp_us = static_cast<uint64_t>(esp_timer_get_time());
+            auto age = [&](uint64_t ts) -> uint32_t {
+                if (!ts || ts > detail.timestamp_us) return UINT32_MAX;
+                return static_cast<uint32_t>(std::min<uint64_t>((detail.timestamp_us - ts) / 1000, UINT32_MAX));
+            };
+            detail.enabled_mask = (cfg::kEnableImu ? 1 : 0) |
+                (cfg::kEnableMagnetometer ? 2 : 0) | (cfg::kEnableUs100Uart ? 4 : 0) |
+                (cfg::kEnableTofSpi ? 8 : 0) | 16;
+            detail.age_ms[0] = age(g_latest_imu_sample_us.load());
+            detail.age_ms[1] = age(g_latest_mag_ts_us.load());
+            detail.age_ms[2] = age(g_latest_us100_ts_us.load());
+            detail.age_ms[3] = age(g_latest_us100_temp_ts_us.load());
+            detail.valid_mask = (detail.age_ms[0] <= 100 ? 1 : 0) |
+                (detail.age_ms[1] <= 500 ? 2 : 0) | (detail.age_ms[2] <= 300 ? 4 : 0) |
+                (age(g_latest_tof_ts_us.load()) <= 500 ? 8 : 0) |
+                (g_drive_feedback_valid.load() ? 16 : 0) | (detail.age_ms[3] <= 5000 ? 32 : 0);
+            detail.ina_online_mask = age(g_latest_ina_poll_us.load()) <= 500 ? g_ina_online_mask.load() : 0;
+            for (size_t i = 0; i < 4; ++i) {
+                if (i < cfg::kNumDriveWheels && cfg::kEnableInaWheel[i]) detail.ina_enabled_mask |= 1u << i;
+                if (detail.ina_online_mask & (1u << i)) {
+                    detail.ina_signed_a[i] = g_latest_ina_signed_a[i].load();
+                    detail.ina_bus_v[i] = g_latest_ina_bus_v[i].load();
+                }
+            }
+            g_udp.sendTelemetryFrame(MsgType::SENSOR_DETAIL, surf_id, &detail, sizeof(detail));
             if (live_mode) {
                 g_link.sendPacket(MsgType::SYS_DIAG, &s_comms_diag, sizeof(s_comms_diag));
             }
