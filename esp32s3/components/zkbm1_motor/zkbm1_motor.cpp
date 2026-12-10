@@ -14,6 +14,7 @@ esp_err_t ZkBm1Drive::setupQuadraturePcnt(gpio_num_t pin_a, gpio_num_t pin_b, pc
     pcnt_unit_config_t unit_cfg = {};
     unit_cfg.high_limit = 30000;
     unit_cfg.low_limit  = -30000;
+    unit_cfg.flags.accum_count = true;
     ESP_ERROR_CHECK(pcnt_new_unit(&unit_cfg, &unit));
 
     pcnt_glitch_filter_config_t filter_cfg = {};
@@ -37,6 +38,8 @@ esp_err_t ZkBm1Drive::setupQuadraturePcnt(gpio_num_t pin_a, gpio_num_t pin_b, pc
     ESP_ERROR_CHECK(pcnt_channel_set_edge_action(chan_b, PCNT_CHANNEL_EDGE_ACTION_INCREASE, PCNT_CHANNEL_EDGE_ACTION_DECREASE));
     ESP_ERROR_CHECK(pcnt_channel_set_level_action(chan_b, PCNT_CHANNEL_LEVEL_ACTION_KEEP, PCNT_CHANNEL_LEVEL_ACTION_INVERSE));
 
+    ESP_ERROR_CHECK(pcnt_unit_add_watch_point(unit, unit_cfg.high_limit));
+    ESP_ERROR_CHECK(pcnt_unit_add_watch_point(unit, unit_cfg.low_limit));
     ESP_ERROR_CHECK(pcnt_unit_enable(unit));
     ESP_ERROR_CHECK(pcnt_unit_clear_count(unit));
     return pcnt_unit_start(unit);
@@ -91,23 +94,34 @@ esp_err_t ZkBm1Drive::init(float wheel_diameter_m) {
     return ESP_OK;
 }
 
-void ZkBm1Drive::readEncoderDeltas(int32_t out_deltas[4]) {
+bool ZkBm1Drive::readEncoderDeltas(int32_t out_deltas[4]) {
     for (size_t i = 0; i < 4; ++i) out_deltas[i] = 0;
-    if (!initialized_) return;
-
+    if (!initialized_) return false;
     for (size_t i = 0; i < cfg::kNumDriveWheels; ++i) {
         int cur = 0;
-        pcnt_unit_get_count(pcnt_[i], &cur);
-        int32_t delta = (cur - last_count_[i]) * cfg::kEncSign[i];
-        last_count_[i]    = cur;
+        if (pcnt_unit_get_count(pcnt_[i], &cur) != ESP_OK) return false;
+        // Accumulated PCNT counts avoid loss caused by manually clearing a
+        // moving encoder. Treat the API's 32-bit count as a wrapping counter.
+        const uint32_t bits = static_cast<uint32_t>(cur) - static_cast<uint32_t>(last_count_[i]);
+        const int64_t signed_delta = bits <= INT32_MAX ? bits : static_cast<int64_t>(bits) - (1LL << 32);
+        const int64_t delta = signed_delta * cfg::kEncSign[i];
+        last_count_[i] = cur;
+        if (delta < INT32_MIN || delta > INT32_MAX) return false;
         total_counts_[i] += delta;
-        out_deltas[i]     = delta;
-
-        if (std::abs(cur) > 20000) {
-            pcnt_unit_clear_count(pcnt_[i]);
-            last_count_[i] = 0;
-        }
+        out_deltas[i] = static_cast<int32_t>(delta);
     }
+    return true;
+}
+
+void ZkBm1Drive::latchFault() {
+    if (!fault_latched_) ESP_LOGE(TAG, "Drive I/O fault; motor output inhibited until reboot");
+    fault_latched_ = true;
+    for (size_t i = 0; i < 4; ++i) {
+        last_duty_[i] = integral_[i] = target_v_[i] = 0;
+    }
+    // Best-effort low output independently on all configured channels.
+    for (size_t ch = 0; ch < kHwPwmMotorCount * 2; ++ch)
+        (void)ledc_stop(LEDC_LOW_SPEED_MODE, static_cast<ledc_channel_t>(LEDC_CHANNEL_0 + ch), 0);
 }
 
 void ZkBm1Drive::setSideSpeedTargets(float left_m_s, float right_m_s) {
@@ -136,51 +150,46 @@ void ZkBm1Drive::setWheelSpeedTargets(const std::array<float, 4>& wheel_targets_
 void ZkBm1Drive::writeZkBm1Channel(size_t hw_motor_idx, float duty_norm) {
     if (!initialized_ || hw_motor_idx >= kHwPwmMotorCount) return;
 
-    const float signed_duty = std::clamp(duty_norm * cfg::kMotorSign[hw_motor_idx],
-                                     -cfg::kMaxMotorDuty, cfg::kMaxMotorDuty);
-
-    last_duty_[hw_motor_idx] = signed_duty;
-
+    if (fault_latched_) return;
+    if (!std::isfinite(duty_norm)) { latchFault(); return; }
+    float signed_duty = cfg::kBenchTestNoMotors ? 0.0f :
+        std::clamp(duty_norm * cfg::kMotorSign[hw_motor_idx], -cfg::kMaxMotorDuty, cfg::kMaxMotorDuty);
+    const float previous = last_duty_[hw_motor_idx];
+    // Coast for one control iteration before reversing the applied PWM.
+    if (previous * signed_duty < 0.0f) signed_duty = 0.0f;
+    const uint32_t pwm_val = static_cast<uint32_t>(std::fabs(signed_duty) * 1023.0f);
     const auto ch_fwd = static_cast<ledc_channel_t>(LEDC_CHANNEL_0 + (hw_motor_idx * 2));
     const auto ch_rev = static_cast<ledc_channel_t>(LEDC_CHANNEL_0 + (hw_motor_idx * 2) + 1);
-
-    if (cfg::kBenchTestNoMotors) {
-        ledc_set_duty(LEDC_LOW_SPEED_MODE, ch_fwd, 0);
-        ledc_update_duty(LEDC_LOW_SPEED_MODE, ch_fwd);
-        ledc_set_duty(LEDC_LOW_SPEED_MODE, ch_rev, 0);
-        ledc_update_duty(LEDC_LOW_SPEED_MODE, ch_rev);
-        return;
-    }
-
-    const uint32_t pwm_val = static_cast<uint32_t>(std::fabs(signed_duty) * 1023.0f);
+    auto set = [](ledc_channel_t channel, uint32_t value) {
+        return ledc_set_duty(LEDC_LOW_SPEED_MODE, channel, value) == ESP_OK &&
+               ledc_update_duty(LEDC_LOW_SPEED_MODE, channel) == ESP_OK;
+    };
+    bool ok = false;
     if (pwm_val < 4) {
-        // Coast stop: IN_FWD = 0, IN_REV = 0
-        ledc_set_duty(LEDC_LOW_SPEED_MODE, ch_fwd, 0);
-        ledc_update_duty(LEDC_LOW_SPEED_MODE, ch_fwd);
-        ledc_set_duty(LEDC_LOW_SPEED_MODE, ch_rev, 0);
-        ledc_update_duty(LEDC_LOW_SPEED_MODE, ch_rev);
+        const bool fwd_off = set(ch_fwd, 0);
+        const bool rev_off = set(ch_rev, 0);
+        ok = fwd_off && rev_off;
+        signed_duty = 0.0f;
     } else if (signed_duty > 0.0f) {
-        // Always zero reverse leg FIRST to avoid transient active braking on direction flip
-        ledc_set_duty(LEDC_LOW_SPEED_MODE, ch_rev, 0);
-        ledc_update_duty(LEDC_LOW_SPEED_MODE, ch_rev);
-        ledc_set_duty(LEDC_LOW_SPEED_MODE, ch_fwd, pwm_val);
-        ledc_update_duty(LEDC_LOW_SPEED_MODE, ch_fwd);
+        ok = set(ch_rev, 0) && set(ch_fwd, pwm_val);
     } else {
-        ledc_set_duty(LEDC_LOW_SPEED_MODE, ch_fwd, 0);
-        ledc_update_duty(LEDC_LOW_SPEED_MODE, ch_fwd);
-        ledc_set_duty(LEDC_LOW_SPEED_MODE, ch_rev, pwm_val);
-        ledc_update_duty(LEDC_LOW_SPEED_MODE, ch_rev);
+        ok = set(ch_fwd, 0) && set(ch_rev, pwm_val);
     }
+    if (!ok) { latchFault(); return; }
+    last_duty_[hw_motor_idx] = std::copysign(static_cast<float>(pwm_val) / 1023.0f, signed_duty);
+    if (signed_duty == 0.0f) last_duty_[hw_motor_idx] = 0.0f;
 }
 
 void ZkBm1Drive::updatePid(float dt_s, bool motors_enabled, DriveTelemetry& out_telem) {
     int32_t deltas[4];
-    readEncoderDeltas(deltas);
+    if (!readEncoderDeltas(deltas)) { latchFault(); return; }
+    motors_enabled = motors_enabled && healthy();
 
+    if (!std::isfinite(dt_s) || dt_s <= 0.0f) { latchFault(); return; }
     const float safe_dt = std::clamp(dt_s, 0.001f, 0.050f);
-    constexpr float kVelAlpha = 0.18f; // ~50 ms LPF at 200 Hz eliminates 0.031 m/s tick quantization
-    constexpr float kKp       = 1.8f;
-    constexpr float kKi       = 4.5f;
+    constexpr float kVelAlpha = cfg::kEncoderVelocityAlpha; // ~50 ms LPF at 200 Hz eliminates 0.031 m/s tick quantization
+    constexpr float kKp       = cfg::kMotorKp;
+    constexpr float kKi       = cfg::kMotorKi;
 
     // 1. Update filtered linear velocity for every active wheel
     for (size_t i = 0; i < cfg::kNumDriveWheels; ++i) {
@@ -219,7 +228,11 @@ void ZkBm1Drive::updatePid(float dt_s, bool motors_enabled, DriveTelemetry& out_
                 writeZkBm1Channel(m, 0.0f);
             } else {
                 const float err = target - meas;
-                integral_[m] = std::clamp(integral_[m] + err * safe_dt, -0.5f, 0.5f);
+                const float candidate = std::clamp(integral_[m] + err * safe_dt, -0.5f, 0.5f);
+                const float candidate_output = kKp * err + kKi * candidate;
+                // Do not integrate farther into saturation.
+                if ((candidate_output <= cfg::kMaxMotorDuty || err < 0) &&
+                    (candidate_output >= -cfg::kMaxMotorDuty || err > 0)) integral_[m] = candidate;
                 writeZkBm1Channel(m, kKp * err + kKi * integral_[m]);
             }
         }
@@ -228,7 +241,7 @@ void ZkBm1Drive::updatePid(float dt_s, bool motors_enabled, DriveTelemetry& out_
     // 4. Populate telemetry snapshot
     for (size_t i = 0; i < 4; ++i) {
         out_telem.v_wheel_m_s[i] = (i < cfg::kNumDriveWheels) ? v_filt_[i] : 0.0f;
-        out_telem.pcnt_total[i]  = (i < cfg::kNumDriveWheels) ? total_counts_[i] : 0;
+        out_telem.pcnt_total[i]  = (i < cfg::kNumDriveWheels) ? static_cast<int32_t>(std::clamp<int64_t>(total_counts_[i], INT32_MIN, INT32_MAX)) : 0;
         if (i < kHwPwmMotorCount) {
             out_telem.pwm_pct[i] = last_duty_[i] * 100.0f;
         } else if (cfg::kDriveLayout == cfg::DriveLayout::FOUR_WD && cfg::kFourWdPairedPwm) {
@@ -259,12 +272,13 @@ void ZkBm1Drive::activeBrake() {
         integral_[i]  = 0.0f;
         last_duty_[i] = 0.0f;
     }
-    if (!initialized_ || cfg::kBenchTestNoMotors) return;
+    if (!healthy() || cfg::kBenchTestNoMotors) return;
 
     // ZK-BM1 Active Electronic Brake: Drive both inputs HIGH (1023)
     for (size_t ch = 0; ch < kHwPwmMotorCount * 2; ++ch) {
-        ledc_set_duty(LEDC_LOW_SPEED_MODE, static_cast<ledc_channel_t>(LEDC_CHANNEL_0 + ch), 1023);
-        ledc_update_duty(LEDC_LOW_SPEED_MODE, static_cast<ledc_channel_t>(LEDC_CHANNEL_0 + ch));
+        const auto channel = static_cast<ledc_channel_t>(LEDC_CHANNEL_0 + ch);
+        if (ledc_set_duty(LEDC_LOW_SPEED_MODE, channel, 1023) != ESP_OK ||
+            ledc_update_duty(LEDC_LOW_SPEED_MODE, channel) != ESP_OK) { latchFault(); return; }
     }
 }
 

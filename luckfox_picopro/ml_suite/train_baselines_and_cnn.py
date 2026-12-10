@@ -30,6 +30,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy import signal, stats
+from sample_continuity import contiguous_ranges
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import classification_report, confusion_matrix, f1_score
 from sklearn.model_selection import GroupKFold
@@ -132,7 +133,8 @@ def _infer_surface_id(d, fpath: Path) -> int:
 
 def _infer_location(d, fpath: Path) -> str:
     if "location" in d:
-        return _scalar_str(d["location"], "locA")
+        value = _scalar_str(d["location"], "").lower()
+        return {"loca": "locA", "locb": "locB", "bench": "bench"}.get(value, value)
     p = fpath.as_posix().lower()
     if "locb" in p or "loc_b" in p:
         return "locB"
@@ -152,100 +154,115 @@ def load_all_runs(data_dir: Path, trim_samples: int = TRIM_SAMPLES) -> WindowDat
 
     for fp_str in npz_files:
         fp = Path(fp_str)
-        d = np.load(fp, allow_pickle=True)
+        with np.load(fp, allow_pickle=False) as d:
 
-        surf_id = _infer_surface_id(d, fp)
-        loc = _infer_location(d, fp)
-        run_id = _scalar_str(d["run_id"], fp.stem) if "run_id" in d else fp.stem
-        tgt_speed = float(np.asarray(d["target_speed_m_s"]).item()) if "target_speed_m_s" in d else 0.35
-
-        # Case 1: Raw 2 kHz time-series .npz (from telemetry_websocket_bridge.py or udp_logger)
-        if "ax_g" in d and "ay_g" in d and "az_g" in d:
-            ax_raw = np.asarray(d["ax_g"], dtype=np.float32)
-            ay_raw = np.asarray(d["ay_g"], dtype=np.float32)
-            az_raw = np.asarray(d["az_g"], dtype=np.float32)
-            n_total = len(ax_raw)
-            if n_total < WIN_LEN + 64:
-                print(f"[WARN] Skipping too-short run {fp.name} ({n_total} samples)")
+            if "synthetic" in d and bool(d["synthetic"]):
+                print(f"[WARN] Skipping synthetic run {fp.name}")
                 continue
+            surf_id = _infer_surface_id(d, fp)
+            if not 0 <= surf_id < 5:
+                continue
+            loc = _infer_location(d, fp)
+            run_id = _scalar_str(d["run_id"], fp.stem) if "run_id" in d else fp.stem
+            tgt_speed = float(np.asarray(d["target_speed_m_s"]).item()) if "target_speed_m_s" in d else float("nan")
 
-            # Apply exact ESP-DSP 5 Hz Butterworth HPF over full run before trimming
-            ax_hp = apply_esp_dsp_hpf(ax_raw)
-            ay_hp = apply_esp_dsp_hpf(ay_raw)
-            az_hp = apply_esp_dsp_hpf(az_raw)
-
-            v_left = np.asarray(d["v_left_m_s"], dtype=np.float32) if "v_left_m_s" in d else np.full(n_total, tgt_speed, dtype=np.float32)
-            v_right = np.asarray(d["v_right_m_s"], dtype=np.float32) if "v_right_m_s" in d else np.full(n_total, tgt_speed, dtype=np.float32)
-            cur_ema = np.asarray(d["current_ema_a"], dtype=np.float32) if "current_ema_a" in d else np.full(n_total, 0.35, dtype=np.float32)
-
-            if "gz_rad_s" in d:
-                gz = np.asarray(d["gz_rad_s"], dtype=np.float32)
-            else:
-                # Fallback if older logger omitted gyro Z: derive yaw rate from differential wheel speeds
-                gz = (v_right - v_left) / TRACK_WIDTH_M
-
-            cmd_vl = np.asarray(d["cmd_v_left_m_s"], dtype=np.float32) if "cmd_v_left_m_s" in d else v_left
-            cmd_vr = np.asarray(d["cmd_v_right_m_s"], dtype=np.float32) if "cmd_v_right_m_s" in d else v_right
-            turn_arr = np.asarray(d["is_turning"], dtype=np.uint8) if "is_turning" in d else None
-
-            # Trim 1.0 s from both ends if run is long enough; otherwise trim 10%
-            trim = trim_samples if n_total > (2 * trim_samples + WIN_LEN * 2) else min(256, n_total // 10)
-            s_idx = trim
-            e_idx = n_total - trim
-
-            for start in range(s_idx, e_idx - WIN_LEN + 1, HOP_LEN):
-                end = start + WIN_LEN
-                mean_spd = float(np.mean(np.abs(0.5 * (v_left[start:end] + v_right[start:end]))))
-                mean_cur = float(np.mean(cur_ema[start:end]))
-                mean_abs_gz = float(np.mean(np.abs(gz[start:end])))
-                mean_vdiff = float(np.mean(np.abs(v_right[start:end] - v_left[start:end])))
-                mean_cmd_vdiff = float(np.mean(np.abs(cmd_vr[start:end] - cmd_vl[start:end])))
-
-                if turn_arr is not None:
-                    turning_flag = 1 if (np.mean(turn_arr[start:end]) >= 0.30 or mean_abs_gz > TURN_OMEGA_THR) else 0
-                else:
-                    turning_flag = 1 if (mean_abs_gz > TURN_OMEGA_THR or mean_cmd_vdiff > TURN_VDIFF_THR) else 0
-
-                win = np.empty((NUM_CHANNELS, WIN_LEN), dtype=np.float32)
-                win[0] = ax_hp[start:end]
-                win[1] = ay_hp[start:end]
-                win[2] = az_hp[start:end]
-                win[3] = mean_spd
-                win[4] = mean_cur
-                win[5] = mean_abs_gz
-
-                X_list.append(win)
-                y_list.append(surf_id)
-                run_list.append(run_id)
-                loc_list.append(loc)
-                spd_list.append(tgt_speed)
-                omega_list.append(mean_abs_gz)
-                vdiff_list.append(mean_vdiff)
-                turn_list.append(turning_flag)
-
-        # Case 2: Pre-windowed .npz (legacy synthetic generator with 'windows' shape (M, 5/6, 256))
-        elif "windows" in d:
-            wins = np.asarray(d["windows"], dtype=np.float32)
-            labels = np.asarray(d["labels"], dtype=np.int64) if "labels" in d else np.full(len(wins), surf_id, dtype=np.int64)
-            for i in range(len(wins)):
-                w = wins[i]
-                if w.shape[0] == 5:
-                    # Synthesize realistic steering channel if legacy 5-ch archive is loaded
-                    sim_gz = float(abs(np.random.normal(0.08, 0.05))) if (i % 4 != 0) else float(np.random.uniform(0.35, 1.35))
-                    w6 = np.vstack([w, np.full((1, WIN_LEN), sim_gz, dtype=np.float32)])
-                elif w.shape[0] == 6:
-                    w6 = w
-                else:
+            # Case 1: Raw 2 kHz time-series .npz (from telemetry_websocket_bridge.py or udp_logger)
+            if "ax_g" in d and "ay_g" in d and "az_g" in d:
+                ax_raw = np.asarray(d["ax_g"], dtype=np.float32)
+                ay_raw = np.asarray(d["ay_g"], dtype=np.float32)
+                az_raw = np.asarray(d["az_g"], dtype=np.float32)
+                n_total = len(ax_raw)
+                if n_total < WIN_LEN + 64:
+                    print(f"[WARN] Skipping too-short run {fp.name} ({n_total} samples)")
                     continue
-                abs_gz = float(np.mean(np.abs(w6[5])))
-                X_list.append(w6)
-                y_list.append(int(labels[i]))
-                run_list.append(run_id)
-                loc_list.append(loc)
-                spd_list.append(float(np.mean(w6[3])))
-                omega_list.append(abs_gz)
-                vdiff_list.append(abs_gz * TRACK_WIDTH_M)
-                turn_list.append(1 if abs_gz > TURN_OMEGA_THR else 0)
+
+                required = ("timestamp_us", "v_left_m_s", "v_right_m_s", "current_ema_a", "gz_rad_s")
+                if not all(k in d for k in required):
+                    print(f"[WARN] Missing measured 6-channel context in {fp.name}; skipping")
+                    continue
+                ts = np.asarray(d["timestamp_us"])
+                v_left = np.asarray(d["v_left_m_s"], dtype=np.float32)
+                v_right = np.asarray(d["v_right_m_s"], dtype=np.float32)
+                cur_ema = np.asarray(d["current_ema_a"], dtype=np.float32)
+                gz = np.asarray(d["gz_rad_s"], dtype=np.float32)
+                arrays = (ts, ax_raw, ay_raw, az_raw, v_left, v_right, cur_ema, gz)
+                if any(arr.shape != (n_total,) or not np.isfinite(arr).all() for arr in arrays):
+                    print(f"[WARN] Invalid raw array shape or value in {fp.name}; skipping")
+                    continue
+                ax_hp, ay_hp, az_hp = (np.empty(n_total, dtype=np.float32) for _ in range(3))
+                ranges = list(contiguous_ranges(ts))
+                for first, last in ranges:
+                    for src, dst in ((ax_raw, ax_hp), (ay_raw, ay_hp), (az_raw, az_hp)):
+                        dst[first:last] = apply_esp_dsp_hpf(src[first:last])
+
+                cmd_vl = np.asarray(d["cmd_v_left_m_s"], dtype=np.float32) if "cmd_v_left_m_s" in d else v_left
+                cmd_vr = np.asarray(d["cmd_v_right_m_s"], dtype=np.float32) if "cmd_v_right_m_s" in d else v_right
+                turn_arr = np.asarray(d["is_turning"], dtype=np.uint8) if "is_turning" in d else None
+
+                optional = (cmd_vl, cmd_vr) + ((turn_arr,) if turn_arr is not None else ())
+                if any(arr.shape != (n_total,) or not np.isfinite(arr).all() for arr in optional):
+                    continue
+
+                # Trim 1.0 s from both ends if run is long enough; otherwise trim 10%
+                trim = trim_samples if n_total > (2 * trim_samples + WIN_LEN * 2) else min(256, n_total // 10)
+                s_idx = trim
+                e_idx = n_total - trim
+
+                # Match firmware hop boundaries after every discontinuity; skip HPF startup.
+                starts = (start for first, last in ranges
+                          for start in range(first + HOP_LEN * math.ceil((max(first + 2000, s_idx) - first) / HOP_LEN),
+                                             min(last, e_idx)-WIN_LEN+1, HOP_LEN))
+                for start in starts:
+                    end = start + WIN_LEN
+                    mean_spd = float(abs(0.5 * (v_left[end-1] + v_right[end-1])))
+                    mean_cur = float(cur_ema[end-1])
+                    mean_abs_gz = float(np.mean(np.abs(gz[end-HOP_LEN:end])))
+                    mean_vdiff = float(np.mean(np.abs(v_right[start:end] - v_left[start:end])))
+                    mean_cmd_vdiff = float(np.mean(np.abs(cmd_vr[start:end] - cmd_vl[start:end])))
+
+                    if turn_arr is not None:
+                        turning_flag = 1 if (np.mean(turn_arr[start:end]) >= 0.30 or mean_abs_gz > TURN_OMEGA_THR) else 0
+                    else:
+                        turning_flag = 1 if (mean_abs_gz > TURN_OMEGA_THR or mean_cmd_vdiff > TURN_VDIFF_THR) else 0
+
+                    win = np.empty((NUM_CHANNELS, WIN_LEN), dtype=np.float32)
+                    win[0] = ax_hp[start:end]
+                    win[1] = ay_hp[start:end]
+                    win[2] = az_hp[start:end]
+                    win[3] = mean_spd
+                    win[4] = mean_cur
+                    win[5] = mean_abs_gz
+
+                    X_list.append(win)
+                    y_list.append(surf_id)
+                    run_list.append(run_id)
+                    loc_list.append(loc)
+                    spd_list.append(tgt_speed if math.isfinite(tgt_speed) else mean_spd)
+                    omega_list.append(mean_abs_gz)
+                    vdiff_list.append(mean_vdiff)
+                    turn_list.append(turning_flag)
+
+            # Case 2: Pre-windowed .npz (legacy synthetic generator with 'windows' shape (M, 5/6, 256))
+            elif "windows" in d:
+                wins = np.asarray(d["windows"], dtype=np.float32)
+                labels = np.asarray(d["labels"], dtype=np.int64) if "labels" in d else np.full(len(wins), surf_id, dtype=np.int64)
+                if wins.ndim != 3 or wins.shape[1:] != (NUM_CHANNELS, WIN_LEN) or labels.shape != (len(wins),):
+                    print(f"[WARN] Invalid window/label shape in {fp.name}; skipping")
+                    continue
+                for i in range(len(wins)):
+                    w = wins[i]
+                    if w.shape != (NUM_CHANNELS, WIN_LEN) or not np.isfinite(w).all() or not 0 <= labels[i] < 5:
+                        continue
+                    w6 = w
+                    abs_gz = float(np.mean(np.abs(w6[5])))
+                    X_list.append(w6)
+                    y_list.append(int(labels[i]))
+                    run_list.append(run_id)
+                    loc_list.append(loc)
+                    spd_list.append(float(np.mean(w6[3])))
+                    omega_list.append(abs_gz)
+                    vdiff_list.append(abs_gz * TRACK_WIDTH_M)
+                    turn_list.append(1 if abs_gz > TURN_OMEGA_THR else 0)
 
     if not X_list:
         raise RuntimeError(f"Loaded 0 valid 256-sample windows from {data_dir}")
@@ -275,11 +292,11 @@ def split_train_val_test(ds: WindowDatasetArrays, seed: int = 42) -> Tuple[np.nd
     rng = np.random.default_rng(seed)
 
     if has_loc_b:
-        test_mask = (ds.locations == "locB")
+        test_mask = np.isin(ds.run_ids, np.unique(ds.run_ids[ds.locations == "locB"]))
         # Include 20% of held-out lifted-wheel runs (location=='bench') in test if lifted has no locB
         lifted_test_exists = np.any(test_mask & (ds.y == 4))
         if not lifted_test_exists:
-            lifted_runs = np.unique(ds.run_ids[ds.y == 4])
+            lifted_runs = np.unique(ds.run_ids[(ds.y == 4) & (ds.locations == "bench")])
             if len(lifted_runs) >= 2:
                 n_hold = max(1, len(lifted_runs) // 5)
                 hold_runs = rng.choice(lifted_runs, size=n_hold, replace=False)
@@ -317,6 +334,15 @@ def split_train_val_test(ds: WindowDatasetArrays, seed: int = 42) -> Tuple[np.nd
     # Strict anti-leakage assertion: zero run_id overlap across splits
     assert len(set(ds.run_ids[train_idx]) & set(ds.run_ids[val_idx])) == 0, "LEAKAGE: train & val share run_id!"
     assert len(set(ds.run_ids[train_idx]) & set(ds.run_ids[test_idx])) == 0, "LEAKAGE: train & test share run_id!"
+    assert not set(ds.run_ids[val_idx]) & set(ds.run_ids[test_idx]), "LEAKAGE: val & test share run_id!"
+    if min(len(train_idx), len(val_idx), len(test_idx)) == 0:
+        raise ValueError("Insufficient independent runs for train/validation/test")
+    for split_name, indices in (("train", train_idx), ("validation", val_idx), ("test", test_idx)):
+        missing = sorted(set(range(NUM_CLASSES)) - set(ds.y[indices]))
+        if split_name == "train" and missing:
+            raise ValueError(f"Training split lacks classes: {missing}; collect independent labelled runs")
+        if missing:
+            print(f"[WARN] {split_name} lacks classes {missing}; macro-F1 includes zero scores for absent classes")
     return train_idx, val_idx, test_idx, split_mode
 
 
@@ -373,12 +399,12 @@ def extract_classical_features(ds: WindowDatasetArrays, indices: np.ndarray) -> 
 
 
 def evaluate_predictions(y_true: np.ndarray, y_pred: np.ndarray, is_turning: np.ndarray, name: str) -> Dict:
-    overall_f1 = float(f1_score(y_true, y_pred, average="macro", zero_division=0))
+    overall_f1 = float(f1_score(y_true, y_pred, labels=list(range(NUM_CLASSES)), average="macro", zero_division=0))
     straight_mask = (is_turning == 0)
     turning_mask = (is_turning == 1)
 
-    straight_f1 = float(f1_score(y_true[straight_mask], y_pred[straight_mask], average="macro", zero_division=0)) if np.any(straight_mask) else None
-    turning_f1 = float(f1_score(y_true[turning_mask], y_pred[turning_mask], average="macro", zero_division=0)) if np.any(turning_mask) else None
+    straight_f1 = float(f1_score(y_true[straight_mask], y_pred[straight_mask], labels=list(range(NUM_CLASSES)), average="macro", zero_division=0)) if np.any(straight_mask) else None
+    turning_f1 = float(f1_score(y_true[turning_mask], y_pred[turning_mask], labels=list(range(NUM_CLASSES)), average="macro", zero_division=0)) if np.any(turning_mask) else None
     cm = confusion_matrix(y_true, y_pred, labels=list(range(NUM_CLASSES))).tolist()
 
     s_str = f"{straight_f1:.4f}" if straight_f1 is not None else "N/A"
@@ -392,6 +418,7 @@ def evaluate_predictions(y_true: np.ndarray, y_pred: np.ndarray, is_turning: np.
         "n_straight": int(straight_mask.sum()),
         "n_turning": int(turning_mask.sum()),
         "confusion_matrix": cm,
+        "class_support": np.bincount(y_true, minlength=NUM_CLASSES).tolist(),
     }
 
 
@@ -414,11 +441,13 @@ def run_classical_baselines(ds: WindowDatasetArrays, train_idx: np.ndarray,
     for g_tr, g_va in gkf.split(F_tr, y_tr, groups=ds.run_ids[tr_full]):
         rf_g = RandomForestClassifier(n_estimators=200, class_weight="balanced", random_state=42, n_jobs=-1)
         rf_g.fit(F_tr[g_tr], y_tr[g_tr])
-        rf_cv_scores.append(f1_score(y_tr[g_va], rf_g.predict(F_tr[g_va]), average="macro", zero_division=0))
+        rf_cv_scores.append(f1_score(y_tr[g_va], rf_g.predict(F_tr[g_va]), labels=list(range(NUM_CLASSES)), average="macro", zero_division=0))
 
+        if len(np.unique(y_tr[g_tr])) < 2:
+            continue
         svm_g = make_pipeline(StandardScaler(), SVC(kernel="rbf", C=3.0, class_weight="balanced"))
         svm_g.fit(F_tr[g_tr], y_tr[g_tr])
-        svm_cv_scores.append(f1_score(y_tr[g_va], svm_g.predict(F_tr[g_va]), average="macro", zero_division=0))
+        svm_cv_scores.append(f1_score(y_tr[g_va], svm_g.predict(F_tr[g_va]), labels=list(range(NUM_CLASSES)), average="macro", zero_division=0))
 
     rf = RandomForestClassifier(n_estimators=200, class_weight="balanced", random_state=42, n_jobs=-1)
     rf.fit(F_tr, y_tr)
@@ -428,7 +457,7 @@ def run_classical_baselines(ds: WindowDatasetArrays, train_idx: np.ndarray,
     svm = make_pipeline(StandardScaler(), SVC(kernel="rbf", C=3.0, class_weight="balanced"))
     svm.fit(F_tr, y_tr)
     svm_res = evaluate_predictions(y_te, svm.predict(F_te), turn_te, "RBF-SVM (34-feat)")
-    svm_res["group_cv_f1_mean"] = float(np.mean(svm_cv_scores))
+    svm_res["group_cv_f1_mean"] = float(np.mean(svm_cv_scores)) if svm_cv_scores else None
 
     return {"random_forest": rf_res, "rbf_svm": svm_res}
 
@@ -505,7 +534,7 @@ def build_balanced_sampler(y: np.ndarray, is_turning: np.ndarray) -> WeightedRan
     """Balances BOTH terrain classes and Straight-vs-Turning strata during mini-batch sampling."""
     strata = y * 2 + is_turning.astype(np.int64)
     counts = np.bincount(strata, minlength=NUM_CLASSES * 2).astype(np.float64)
-    inv_w = np.where(counts > 0, 1.0 / counts, 0.0)
+    inv_w = np.divide(1.0, counts, out=np.zeros_like(counts), where=counts > 0)
     sample_weights = inv_w[strata]
     return WeightedRandomSampler(
         weights=torch.from_numpy(sample_weights).double(),
@@ -571,7 +600,7 @@ def train_cnn_model(
                 logits = model(xb.to(device))
                 va_preds.append(logits.argmax(dim=1).cpu().numpy())
                 va_targets.append(yb.numpy())
-        va_f1 = f1_score(np.concatenate(va_targets), np.concatenate(va_preds), average="macro", zero_division=0)
+        va_f1 = f1_score(np.concatenate(va_targets), np.concatenate(va_preds), labels=list(range(NUM_CLASSES)), average="macro", zero_division=0)
 
         if va_f1 > best_val_f1:
             best_val_f1 = va_f1
@@ -661,6 +690,8 @@ def export_artifacts(
         need = min(len(rem), num_calib - len(chosen))
         chosen.extend(rng.choice(rem, size=need, replace=False).tolist())
 
+    # Avoid truncating the last class when quotas round up.
+    rng.shuffle(chosen)
     chosen = chosen[:num_calib]
     calib_txt = calib_dir / "calib_dataset.txt"
     with open(calib_txt, "w", encoding="utf-8") as f:
@@ -672,7 +703,7 @@ def export_artifacts(
     print(f"[EXPORT] {len(chosen)} stratified calibration windows -> {calib_txt}")
 
     # 4. Estimate symmetric 99.9th-percentile INT8 input scale & write ESP32-S3 header
-    #    (Updated automatically if convert_to_rknn_rv1106.py extracts exact RKNN scale/zp)
+    #    Provisional only: exact RKNN native input metadata must replace this estimate.
     abs_p999 = float(np.percentile(np.abs(X_train_norm[chosen]), 99.9))
     est_scale = max(abs_p999 / 127.0, 1e-3)
     est_zp = 0
@@ -694,7 +725,7 @@ inline constexpr int8_t kInputZeroPoint   = {est_zp};
 }} // namespace robot::ml
 """
     hdr_path.write_text(hdr_text, encoding="utf-8")
-    print(f"[EXPORT] ESP32-S3 header saved -> {hdr_path}")
+    print(f"[EXPORT] PROVISIONAL ESP32-S3 header -> {hdr_path}; replace estimated scale/zp with exact RKNN native input metadata before deployment")
 
 
 # ============================================================================
@@ -712,6 +743,8 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
+    if args.epochs <= 0 or args.batch_size <= 0 or not math.isfinite(args.lr) or args.lr <= 0:
+        parser.error("epochs, batch size and learning rate must be positive")
     set_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[NEUMA TRAIN] Device: {device} | Loading runs from: {args.data_dir}")
@@ -730,6 +763,8 @@ def main() -> None:
 
     report: Dict = {
         "split_mode": split_mode,
+        "seed": args.seed,
+        "split_run_ids": {name: sorted(set(ds.run_ids[idx].tolist())) for name, idx in (("train", train_idx), ("validation", val_idx), ("test", test_idx))},
         "num_channels": NUM_CHANNELS,
         "channel_names": CHANNEL_NAMES,
         "total_windows": int(len(ds.y)),
@@ -779,7 +814,9 @@ def main() -> None:
     # --- Experiment 3: Unseen Speed Robustness (Train 0.20 & 0.35 m/s -> Test 0.50 m/s) ---
     if not args.skip_speed_exp:
         fast_mask = ds.speeds >= 0.45
-        slow_med_mask = ds.speeds < 0.45
+        # Hold out whole runs containing any high-speed windows.
+        fast_runs = np.unique(ds.run_ids[fast_mask])
+        slow_med_mask = (ds.speeds < 0.45) & ~np.isin(ds.run_ids, fast_runs)
         if np.any(fast_mask) and np.any(slow_med_mask):
             print("\n=== Experiment 3: Unseen Speed Robustness (Train <=0.35 m/s -> Test >=0.50 m/s) ===")
             sm_idx = np.where(slow_med_mask)[0]
@@ -790,14 +827,18 @@ def main() -> None:
             rng.shuffle(sm_runs)
             n_val_r = max(1, len(sm_runs) // 5)
             v_mask = np.isin(ds.run_ids[sm_idx], sm_runs[:n_val_r])
-            _, spd_m, _, _ = train_cnn_model(
-                ds.X[sm_idx[~v_mask]], ds.y[sm_idx[~v_mask]], ds.is_turning[sm_idx[~v_mask]],
-                ds.X[sm_idx[v_mask]], ds.y[sm_idx[v_mask]],
-                ds.X[fast_idx], ds.y[fast_idx], ds.is_turning[fast_idx],
-                channel_indices=[0, 1, 2, 3, 4, 5], label="CNN 6-Ch (Unseen 0.50m/s)",
-                epochs=max(25, args.epochs - 10), batch_size=args.batch_size, lr=args.lr, device=device,
-            )
-            report["exp3_speed_robustness"] = spd_m
+            if not np.any(v_mask) or not np.any(~v_mask) or set(ds.y[sm_idx[~v_mask]]) != set(range(NUM_CLASSES)):
+                print("[WARN] Insufficient independent slow-speed training/validation runs; speed experiment skipped")
+                report["exp3_speed_robustness"] = {"status": "insufficient_data"}
+            else:
+                _, spd_m, _, _ = train_cnn_model(
+                    ds.X[sm_idx[~v_mask]], ds.y[sm_idx[~v_mask]], ds.is_turning[sm_idx[~v_mask]],
+                    ds.X[sm_idx[v_mask]], ds.y[sm_idx[v_mask]],
+                    ds.X[fast_idx], ds.y[fast_idx], ds.is_turning[fast_idx],
+                    channel_indices=[0, 1, 2, 3, 4, 5], label="CNN 6-Ch (Unseen 0.50m/s)",
+                    epochs=max(25, args.epochs - 10), batch_size=args.batch_size, lr=args.lr, device=device,
+                )
+                report["exp3_speed_robustness"] = spd_m
 
     report_path = args.out_dir / "training_report.json"
     report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")

@@ -1,3 +1,5 @@
+> **NEUMA v2 migration:** See [authenticated commands, disk-backed missions and calibration](docs/NEUMA_V2_MIGRATION.md) before deploying this branch. Legacy command packets are no longer accepted.
+
 # grit
 
 **Camera-free terrain mapping by feel.** *(formerly Project NEUMA)*

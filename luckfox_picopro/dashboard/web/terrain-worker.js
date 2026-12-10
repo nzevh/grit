@@ -89,7 +89,7 @@ function buildSurface(data) {
           if (cx < 0 || cx >= dim) continue;
           const ci = cy * dim + cx;
           if (!mapped[ci] || !Number.isFinite(data.heights[ci])) continue;
-          hSum += data.heights[ci] - 0.008;
+          hSum += data.heights[ci];
           const cp = ci * 3;
           rSum += cellRgb[cp];
           gSum += cellRgb[cp + 1];
@@ -135,7 +135,7 @@ function buildSurface(data) {
   }
 
   const maxIndices = dim * dim * 6;
-  const indicesTmp = new Uint16Array(maxIndices);
+  const indicesTmp = new Uint32Array(maxIndices);
   let indexCount = 0;
   for (let y = 0; y < dim; y++) {
     for (let x = 0; x < dim; x++) {
@@ -159,7 +159,7 @@ function buildSurface(data) {
   if (!indexCount) {
     return {
       positions: new Float32Array(0), colors: new Float32Array(0),
-      normals: new Float32Array(0), indices: new Uint16Array(0),
+      normals: new Float32Array(0), indices: new Uint32Array(0),
       bounds: { center: [0, 0, 0], radius: 1 }, faceCount: 0,
     };
   }
@@ -168,7 +168,7 @@ function buildSurface(data) {
   // exports free of isolated/unreferenced vertices in sparse maps.
   const used = new Uint8Array(cornerCount);
   for (let i = 0; i < indexCount; i++) used[indicesTmp[i]] = 1;
-  const remap = new Uint16Array(cornerCount);
+  const remap = new Uint32Array(cornerCount);
   let vertexCount = 0;
   for (let i = 0; i < cornerCount; i++) if (used[i]) remap[i] = vertexCount++;
 
@@ -196,7 +196,7 @@ function buildSurface(data) {
     }
   }
 
-  const indices = new Uint16Array(indexCount);
+  const indices = new Uint32Array(indexCount);
   for (let i = 0; i < indexCount; i++) indices[i] = remap[indicesTmp[i]];
 
   // Compute smooth vertex normals in the worker, not on the render thread.

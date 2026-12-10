@@ -19,12 +19,14 @@ esp_err_t Mmc5983ma::init(i2c_master_bus_handle_t bus_handle, uint32_t scl_speed
 
     // Control Reg 0 (0x09): Do SET (0x08) and enable Auto_SR_en (0x20)
     uint8_t cmd_set[2] = {0x09, 0x28};
-    i2c_master_transmit(dev_, cmd_set, 2, 20);
+    err = i2c_master_transmit(dev_, cmd_set, 2, 20);
+    if (err != ESP_OK) return err;
     vTaskDelay(pdMS_TO_TICKS(2));
 
     // Control Reg 1 (0x0A): 100 Hz BW (0x00)
     uint8_t cmd_bw[2] = {0x0A, 0x00};
-    i2c_master_transmit(dev_, cmd_bw, 2, 20);
+    err = i2c_master_transmit(dev_, cmd_bw, 2, 20);
+    if (err != ESP_OK) return err;
 
     // Control Reg 2 (0x0B): Continuous mode @ 50 Hz (0x0B)
     uint8_t cmd_cm[2] = {0x0B, 0x0B};

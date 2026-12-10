@@ -14,9 +14,15 @@ esp_err_t Us100Uart::init(uart_port_t port, gpio_num_t tx_pin, gpio_num_t rx_pin
     uart_cfg.rx_flow_ctrl_thresh = 0;
     uart_cfg.source_clk          = UART_SCLK_DEFAULT;
 
-    ESP_ERROR_CHECK_WITHOUT_ABORT(uart_driver_install(port_, 256, 0, 0, nullptr, 0));
-    ESP_ERROR_CHECK_WITHOUT_ABORT(uart_param_config(port_, &uart_cfg));
-    esp_err_t err = uart_set_pin(port_, tx_pin, rx_pin, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+    initialized_ = false;
+    esp_err_t err = uart_driver_install(port_, 256, 0, 0, nullptr, 0);
+    if (err != ESP_OK) return err;
+    err = uart_param_config(port_, &uart_cfg);
+    if (err == ESP_OK) err = uart_set_pin(port_, tx_pin, rx_pin, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+    if (err != ESP_OK) {
+        uart_driver_delete(port_);
+        return err;
+    }
     if (err == ESP_OK) {
         initialized_ = true;
     }
@@ -25,10 +31,10 @@ esp_err_t Us100Uart::init(uart_port_t port, gpio_num_t tx_pin, gpio_num_t rx_pin
 
 esp_err_t Us100Uart::readDistanceMm(uint16_t& out_mm, uint32_t timeout_ms) {
     if (!initialized_) return ESP_ERR_INVALID_STATE;
-    uart_flush_input(port_);
+    if (uart_flush_input(port_) != ESP_OK) return ESP_FAIL;
 
     const uint8_t cmd = 0x55; // Trigger temperature-compensated distance
-    uart_write_bytes(port_, &cmd, 1);
+    if (uart_write_bytes(port_, &cmd, 1) != 1) return ESP_FAIL;
 
     uint8_t rx[2] = {0, 0};
     int len = uart_read_bytes(port_, rx, 2, pdMS_TO_TICKS(timeout_ms));
@@ -41,10 +47,10 @@ esp_err_t Us100Uart::readDistanceMm(uint16_t& out_mm, uint32_t timeout_ms) {
 
 esp_err_t Us100Uart::readTemperatureC(int8_t& out_temp_c, uint32_t timeout_ms) {
     if (!initialized_) return ESP_ERR_INVALID_STATE;
-    uart_flush_input(port_);
+    if (uart_flush_input(port_) != ESP_OK) return ESP_FAIL;
 
     const uint8_t cmd = 0x50; // Trigger temperature readout
-    uart_write_bytes(port_, &cmd, 1);
+    if (uart_write_bytes(port_, &cmd, 1) != 1) return ESP_FAIL;
 
     uint8_t raw = 0;
     int len = uart_read_bytes(port_, &raw, 1, pdMS_TO_TICKS(timeout_ms));

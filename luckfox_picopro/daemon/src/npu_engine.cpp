@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include "../../../esp32s3/components/robot_common/include/model_calib_constants.hpp"
 
 namespace neuma {
 
@@ -20,7 +21,7 @@ NpuEngine::~NpuEngine() {
 }
 
 bool NpuEngine::init(const std::string& model_path) {
-    ema_probs_.fill(1.0f / static_cast<float>(kNumClasses));
+    std::fill_n(ema_probs_, kNumClasses, 1.0f / kNumClasses);
 
 #if ENABLE_RKNPU2
     int ret = rknn_init(&ctx_, const_cast<char*>(model_path.c_str()), 0, 0, nullptr);
@@ -43,7 +44,19 @@ bool NpuEngine::init(const std::string& model_path) {
         std::cerr << "[NPU] RKNN_QUERY_NATIVE_INPUT_ATTR failed (ret=" << ret << ")\n";
         return false;
     }
-    in_attr_.type = RKNN_TENSOR_INT8;
+    // Zero-copy is only safe when the quantized input contract matches firmware.
+    if (in_attr_.type != RKNN_TENSOR_INT8 || in_attr_.n_elems != kNumChannels * kWinLen ||
+        in_attr_.size_with_stride < kNumChannels * kWinLen ||
+        !std::isfinite(in_attr_.scale) || std::fabs(in_attr_.scale - robot::ml::kInputScale) > 1e-6f ||
+        in_attr_.zp != robot::ml::kInputZeroPoint ||
+        (in_attr_.fmt != RKNN_TENSOR_NHWC && in_attr_.fmt != RKNN_TENSOR_NCHW)) {
+        std::cerr << "[NPU] Firmware/model quantization or layout mismatch; refusing inference. Native scale="
+                  << in_attr_.scale << ", zero point=" << in_attr_.zp
+                  << ". Match the firmware header before deployment.\n";
+        return false;
+    }
+    if (in_attr_.fmt == RKNN_TENSOR_NCHW && in_attr_.size_with_stride != kNumChannels * kWinLen) return false;
+    if (in_attr_.fmt == RKNN_TENSOR_NHWC && in_attr_.size_with_stride % kWinLen != 0) return false;
     in_attr_.pass_through = 1; // ESP32-S3 already quantized inputs to INT8
 
     std::memset(&out_attr_, 0, sizeof(out_attr_));
@@ -54,6 +67,8 @@ bool NpuEngine::init(const std::string& model_path) {
         return false;
     }
 
+    if (out_attr_.n_elems != kNumClasses ||
+        (out_attr_.type != RKNN_TENSOR_INT8 && out_attr_.type != RKNN_TENSOR_UINT8 && out_attr_.type != RKNN_TENSOR_FLOAT32)) return false;
     in_mem_  = rknn_create_mem(ctx_, in_attr_.size_with_stride);
     out_mem_ = rknn_create_mem(ctx_, out_attr_.size_with_stride);
     if (!in_mem_ || !out_mem_) {
@@ -71,17 +86,18 @@ bool NpuEngine::init(const std::string& model_path) {
               << (in_attr_.fmt == RKNN_TENSOR_NHWC ? "NHWC" : "NCHW")
               << ", size_with_stride=" << in_attr_.size_with_stride
               << ", in_scale=" << in_attr_.scale << ", in_zp=" << in_attr_.zp << ")\n";
-    ready_ = true;
+    initialized_ = true;
     return true;
 #else
+    (void)model_path;
     std::cout << "[NPU] Host Mock-NPU mode active (6-Ch, ENABLE_RKNPU2=0).\n";
-    ready_ = true;
+    initialized_ = true;
     return true;
 #endif
 }
 
 bool NpuEngine::infer(const WindowPayload& win, ClassificationEvent& out_ev) {
-    if (!ready_) return false;
+    if (!initialized_) return false;
     const auto t0 = std::chrono::steady_clock::now();
 
     float logits[kNumClasses]{0.0f};
@@ -137,6 +153,7 @@ bool NpuEngine::infer(const WindowPayload& win, ClassificationEvent& out_ev) {
 #endif
 
     // Numerically stable Softmax + 3-window EMA probability smoothing (0.45 * p_t + 0.55 * p_prev)
+    for (float v : logits) if (!std::isfinite(v)) return false;
     float max_l = logits[0];
     for (int c = 1; c < kNumClasses; ++c) max_l = std::max(max_l, logits[c]);
     float exp_sum = 0.0f;
@@ -162,6 +179,15 @@ bool NpuEngine::infer(const WindowPayload& win, ClassificationEvent& out_ev) {
     out_ev.timestamp_us  = win.timestamp_us;
     out_ev.class_id      = best_c;
     out_ev.confidence    = best_p;
+    float sum_sq = 0;
+    for (int c = 0; c < 3; ++c) {
+        for (int i = 0; i < kWinLen; ++i) {
+            float v = (static_cast<float>(win.data[c][i]) - robot::ml::kInputZeroPoint) *
+                      robot::ml::kInputScale * robot::ml::kChannelStd[c] + robot::ml::kChannelMean[c];
+            sum_sq += v * v;
+        }
+    }
+    out_ev.vibration_rms_g = std::sqrt(sum_sq / kWinLen);
     out_ev.infer_time_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
     return true;
 }

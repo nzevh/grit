@@ -3,6 +3,7 @@
 #include <cmath>
 #include <algorithm>
 #include "robot_config.hpp"
+#include "experimental_planar_ekf.hpp"
 
 namespace robot {
 
@@ -26,7 +27,7 @@ struct SlipCues {
 class PoseEstimator {
 public:
     void setTrackWidth(float track_width_m) {
-        if (track_width_m > 0.05f && track_width_m < 0.60f) {
+        if (track_width_m > 0.02f && track_width_m < 1.0f) {
             track_width_m_ = track_width_m;
         }
     }
@@ -63,10 +64,17 @@ public:
 
         float alpha_enc   = (slip < 0.25f) ? 0.05f : 0.0f;
         float omega_fused = (1.0f - alpha_enc) * gz_rad_s + alpha_enc * omega_enc;
-        yaw_ += omega_fused * safe_dt;
+        const float delta_yaw = omega_fused * safe_dt;
+        const float mid_yaw = yaw_ + 0.5f * delta_yaw;
+        yaw_ = std::remainder(yaw_ + delta_yaw, 6.283185307179586f);
 
-        x_ += v_linear * std::cos(yaw_) * safe_dt;
-        y_ += v_linear * std::sin(yaw_) * safe_dt;
+        const float horizontal_v = v_linear * std::cos(pitch_);
+        x_ += horizontal_v * std::cos(mid_yaw) * safe_dt;
+        y_ += horizontal_v * std::sin(mid_yaw) * safe_dt;
+        if constexpr (cfg::kEnableExperimentalEkf) {
+            ekf_.update(safe_dt, horizontal_v, gz_rad_s, omega_enc, slip);
+            x_ = ekf_.x(); y_ = ekf_.y(); yaw_ = ekf_.yaw();
+        }
         if (std::fabs(v_linear) > 0.01f) {
             z_ += v_linear * std::sin(pitch_) * safe_dt;
         }
@@ -81,6 +89,7 @@ public:
     }
 
 private:
+    ExperimentalPlanarEkf ekf_;
     float track_width_m_{cfg::kTrackWidthM};
     float x_{0.0f}, y_{0.0f}, z_{0.0f};
     float yaw_{0.0f}, pitch_{0.0f}, roll_{0.0f};

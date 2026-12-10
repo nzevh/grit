@@ -108,8 +108,8 @@ struct ClassificationEvent {
 
 // Modified 5cm x 5cm grid cell for live WebSocket dashboard streaming
 struct CellDelta {
-    uint16_t gx;
-    uint16_t gy;
+    int32_t gx;
+    int32_t gy;
     float    height_m;
     float    variance_m2;
     float    roughness_g;

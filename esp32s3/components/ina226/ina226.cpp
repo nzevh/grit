@@ -23,7 +23,8 @@ esp_err_t Ina226::readReg16(uint8_t reg_addr, uint16_t& val) {
 
 esp_err_t Ina226::init(i2c_master_bus_handle_t bus_handle, uint8_t i2c_addr,
                        uint32_t scl_speed_hz, float shunt_ohms, float max_amps) {
-    if (shunt_ohms <= 0.0001f) return ESP_ERR_INVALID_ARG;
+    initialized_ = false;
+    if (!std::isfinite(shunt_ohms) || !std::isfinite(max_amps) || max_amps <= 0 || shunt_ohms <= 0.0001f) return ESP_ERR_INVALID_ARG;
 
     i2c_device_config_t dev_cfg = {};
     dev_cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;

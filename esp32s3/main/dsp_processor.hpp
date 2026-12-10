@@ -54,7 +54,7 @@ public:
         dsps_biquad_f32(raw_y, &window_f32_[1][128], 128, coeffs_, w_y_);
         dsps_biquad_f32(raw_z, &window_f32_[2][128], 128, coeffs_, w_z_);
 
-        hop_count_++;
+        if (hop_count_ < 2) ++hop_count_;
         if (hop_count_ < 2) return false; // Wait until full 256-sample window is filled
 
         out_window.timestamp_us = hop[127].timestamp_us;
@@ -85,8 +85,12 @@ public:
 private:
     static inline int8_t quantizeChannel(float val, int ch) noexcept {
         const float z = (val - ml::kChannelMean[ch]) / ml::kChannelStd[ch];
-        const int32_t q = static_cast<int32_t>(std::lround(z / ml::kInputScale)) + ml::kInputZeroPoint;
-        return static_cast<int8_t>(std::clamp<int32_t>(q, -128, 127));
+        const float scaled = z / ml::kInputScale;
+        if (std::isnan(scaled)) return static_cast<int8_t>(ml::kInputZeroPoint);
+        // Clamp before converting to integer: lround on overflow is unsafe.
+        const float bounded = std::clamp(scaled, -128.0f - ml::kInputZeroPoint,
+                                                127.0f - ml::kInputZeroPoint);
+        return static_cast<int8_t>(std::lround(bounded) + ml::kInputZeroPoint);
     }
 
     float    coeffs_[5]{};

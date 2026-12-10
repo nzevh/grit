@@ -3,6 +3,9 @@
 #include <iomanip>
 #include <algorithm>
 #include <iostream>
+#include <cstdio>
+#include <cstdlib>
+#include <unistd.h>
 
 namespace neuma {
 
@@ -20,10 +23,19 @@ static inline float lerpAngleRad(float a0, float a1, float alpha) noexcept {
     return a0 + alpha * diff;
 }
 
-TerrainMapper::TerrainMapper(const MapperConfig& cfg)
-    : cfg_(cfg),
-      raw_grid_(kGridDim * kGridDim),
-      corrected_grid_(kGridDim * kGridDim) {
+static std::filesystem::path createMissionDirectory(const std::string& root) {
+    std::filesystem::create_directories(root);
+    std::string pattern = root + "/neuma_mission_XXXXXX";
+    if (!mkdtemp(pattern.data())) throw std::runtime_error("cannot create mission storage");
+    std::cout << "[MAP] Disk-backed mission: " << pattern << "\n";
+    return pattern;
+}
+
+TerrainMapper::TerrainMapper(const MapperConfig& cfg, const std::string& storage_root)
+    : cfg_(cfg), mission_dir_(createMissionDirectory(storage_root)),
+      raw_grid_(mission_dir_ / "raw"), corrected_grid_(mission_dir_ / "corrected"),
+      all_poses_(mission_dir_ / "pose.bin"), all_tofs_(mission_dir_ / "tof.bin"),
+      all_classes_(mission_dir_ / "class.bin") {
     constexpr float kFovRad = 45.0f * (3.14159265358979323846f / 180.0f);
     constexpr float kStep   = kFovRad / 8.0f;
     const float tilt_rad    = cfg_.tof_tilt_down_deg * (3.14159265358979323846f / 180.0f);
@@ -47,19 +59,29 @@ TerrainMapper::TerrainMapper(const MapperConfig& cfg)
 }
 
 void TerrainMapper::pushDirtyCell(int gx, int gy, const GridCell& c) {
-    if (dirty_cells_.size() >= 512) {
-        dirty_cells_.pop_front();
-    }
-    dirty_cells_.push_back(CellDelta{
-        .gx             = static_cast<uint16_t>(gx),
-        .gy             = static_cast<uint16_t>(gy),
+    CellDelta delta{
+        .gx             = gx,
+        .gy             = gy,
         .height_m       = c.height_m,
         .variance_m2    = c.variance_m2,
         .roughness_g    = c.roughness_g,
         .dominant_class = c.dominant_class,
         .confidence_pct = c.confidence_pct,
         .flags          = c.flags
-    });
+    };
+    if (isObstacle(raw_grid_, gx, gy, c)) delta.flags |= kFlagObstacle;
+    else delta.flags &= ~kFlagObstacle;
+    for (auto& pending : dirty_cells_) {
+        if (pending.gx == gx && pending.gy == gy) {
+            pending = delta;
+            return;
+        }
+    }
+    if (dirty_cells_.size() >= 512) {
+        dirty_cells_.pop_front();
+        ++dirty_drops_;
+    }
+    dirty_cells_.push_back(delta);
 }
 
 std::vector<CellDelta> TerrainMapper::popDirtyCells(size_t max_count) {
@@ -76,6 +98,10 @@ std::vector<CellDelta> TerrainMapper::popDirtyCells(size_t max_count) {
 
 void TerrainMapper::ingestPose(const PosePayload& pose) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!std::isfinite(pose.x) || !std::isfinite(pose.y) || !std::isfinite(pose.z) ||
+        !std::isfinite(pose.yaw) || !std::isfinite(pose.pitch) || !std::isfinite(pose.roll) ||
+        !std::isfinite(pose.speed) || !std::isfinite(pose.slip_score)) return;
+    if (!pose_ring_.empty() && pose.timestamp_us <= pose_ring_.back().timestamp_us) return;
     PosePayload p = pose;
     p.z += z_drift_offset_m_;
 
@@ -83,66 +109,86 @@ void TerrainMapper::ingestPose(const PosePayload& pose) {
     if (pose_ring_.size() > 500) {
         pose_ring_.pop_front();
     }
-    all_poses_.push_back(p);
+    all_poses_.append(p);
 
-    if (has_class_) {
-        fuseWheelLayer(p, latest_class_, raw_grid_, true);
-    }
+    // Geometry is updated per pose, classification evidence once per window.
+    ClassificationEvent no_class{};
+    fuseWheelLayer(p, no_class, raw_grid_, true);
 }
 
 void TerrainMapper::ingestClassification(const ClassificationEvent& ev) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (ev.class_id >= 5 || !std::isfinite(ev.confidence) || ev.confidence < 0 || ev.confidence > 1 ||
+        !std::isfinite(ev.vibration_rms_g) ||
+        (has_class_ && ev.timestamp_us <= latest_class_.timestamp_us)) return;
+    for (float prob : ev.probs) if (!std::isfinite(prob) || prob < 0 || prob > 1) return;
     latest_class_ = ev;
     has_class_ = true;
-    all_classes_.push_back(ev);
+    all_classes_.append(ev);
+    PosePayload pose{};
+    if (interpolatePose(ev.timestamp_us, pose)) fuseWheelLayer(pose, ev, raw_grid_, true);
 }
 
 void TerrainMapper::ingestTofAndUltrasonic(const TofPayload& tof) {
     std::lock_guard<std::mutex> lock(mutex_);
-    all_tofs_.push_back(tof);
+    all_tofs_.append(tof);
 
     PosePayload interp_pose{};
     if (!interpolatePose(tof.timestamp_us, interp_pose)) {
         return;
     }
     fuseTofIntoGrid(tof, interp_pose, raw_grid_, true);
+    if (cfg_.experimental_loop_closure) {
+        if (auto candidate = loop_detector_.observe(interp_pose, tof)) {
+            std::cout << "[EXPERIMENTAL] Revisit candidate " << candidate->earlier_us << " -> "
+                      << candidate->current_us << " RMS=" << candidate->rms_m << "m, pose separation="
+                      << candidate->distance_m << "m; no automatic correction\n";
+        }
+    }
 }
 
 bool TerrainMapper::interpolatePose(uint64_t timestamp_us, PosePayload& out_pose) const {
     if (pose_ring_.empty()) return false;
     if (timestamp_us <= pose_ring_.front().timestamp_us) {
+        if (pose_ring_.front().timestamp_us - timestamp_us > 50000) return false;
         out_pose = pose_ring_.front();
         return true;
     }
     if (timestamp_us >= pose_ring_.back().timestamp_us) {
+        if (timestamp_us - pose_ring_.back().timestamp_us > 50000) return false;
         out_pose = pose_ring_.back();
         return true;
     }
 
-    for (size_t i = 1; i < pose_ring_.size(); ++i) {
-        const auto& p0 = pose_ring_[i - 1];
-        const auto& p1 = pose_ring_[i];
-        if (timestamp_us >= p0.timestamp_us && timestamp_us <= p1.timestamp_us) {
-            const double dt = static_cast<double>(p1.timestamp_us - p0.timestamp_us);
-            const float alpha = (dt > 0.0) ? static_cast<float>((timestamp_us - p0.timestamp_us) / dt) : 0.0f;
-
-            out_pose.timestamp_us = timestamp_us;
-            out_pose.x          = p0.x          + alpha * (p1.x - p0.x);
-            out_pose.y          = p0.y          + alpha * (p1.y - p0.y);
-            out_pose.z          = p0.z          + alpha * (p1.z - p0.z);
-            out_pose.yaw        = lerpAngleRad(p0.yaw, p1.yaw, alpha);
-            out_pose.pitch      = p0.pitch      + alpha * (p1.pitch - p0.pitch);
-            out_pose.roll       = p0.roll       + alpha * (p1.roll - p0.roll);
-            out_pose.speed      = p0.speed      + alpha * (p1.speed - p0.speed);
-            out_pose.slip_score = p0.slip_score + alpha * (p1.slip_score - p0.slip_score);
-            return true;
-        }
+    // The pose history is timestamp-ordered; binary search also scales to
+    // the longer history used when rebuilding a corrected map.
+    const auto upper = std::lower_bound(pose_ring_.begin(), pose_ring_.end(), timestamp_us,
+        [](const PosePayload& p, uint64_t t) { return p.timestamp_us < t; });
+    if (upper == pose_ring_.end()) return false;
+    if (upper->timestamp_us == timestamp_us) {
+        out_pose = *upper;
+        return true;
     }
-    return false;
+    const auto& p1 = *upper;
+    const auto& p0 = *(upper - 1);
+    // Reject missing pose intervals rather than inventing a trajectory.
+    const auto gap_us = p1.timestamp_us - p0.timestamp_us;
+    if (!gap_us || gap_us > 100000) return false;
+    const float alpha = static_cast<float>(static_cast<double>(timestamp_us - p0.timestamp_us) / gap_us);
+    out_pose.timestamp_us = timestamp_us;
+    out_pose.x          = p0.x          + alpha * (p1.x - p0.x);
+    out_pose.y          = p0.y          + alpha * (p1.y - p0.y);
+    out_pose.z          = p0.z          + alpha * (p1.z - p0.z);
+    out_pose.yaw        = lerpAngleRad(p0.yaw, p1.yaw, alpha);
+    out_pose.pitch      = p0.pitch      + alpha * (p1.pitch - p0.pitch);
+    out_pose.roll       = p0.roll       + alpha * (p1.roll - p0.roll);
+    out_pose.speed      = p0.speed      + alpha * (p1.speed - p0.speed);
+    out_pose.slip_score = p0.slip_score + alpha * (p1.slip_score - p0.slip_score);
+    return true;
 }
 
 void TerrainMapper::fuseTofIntoGrid(const TofPayload& tof, const PosePayload& pose,
-                                    std::vector<GridCell>& grid, bool record_dirty) {
+                                    DiskTileGrid<GridCell>& grid, bool record_dirty) {
     const float cy = std::cos(pose.yaw),   sy = std::sin(pose.yaw);
     const float cp = std::cos(pose.pitch), sp = std::sin(pose.pitch);
     const float cr = std::cos(pose.roll),  sr = std::sin(pose.roll);
@@ -175,7 +221,7 @@ void TerrainMapper::fuseTofIntoGrid(const TofPayload& tof, const PosePayload& po
         int gx = 0, gy = 0;
         if (!worldToGrid(wx, wy, gx, gy)) continue;
 
-        GridCell& cell = grid[gy * kGridDim + gx];
+        GridCell& cell = grid.at(gx, gy);
         const float r = cfg_.flat_floor_var_m2 * (1.0f + 0.5f * d_m * d_m) * slip_factor * (st == 9 ? 2.0f : 1.0f);
 
         if (std::isnan(cell.height_m)) {
@@ -201,7 +247,7 @@ void TerrainMapper::fuseTofIntoGrid(const TofPayload& tof, const PosePayload& po
             float oy = pose.y + d_us * std::sin(ang);
             int gx = 0, gy = 0;
             if (worldToGrid(ox, oy, gx, gy)) {
-                GridCell& c = grid[gy * kGridDim + gx];
+                GridCell& c = grid.at(gx, gy);
                 if (std::isnan(c.height_m)) {
                     c.height_m = pose.z + cfg_.step_thresh_m * 1.5f;
                     if (record_dirty) mapped_cell_count_++;
@@ -214,7 +260,7 @@ void TerrainMapper::fuseTofIntoGrid(const TofPayload& tof, const PosePayload& po
 }
 
 void TerrainMapper::fuseWheelLayer(const PosePayload& pose, const ClassificationEvent& cls,
-                                   std::vector<GridCell>& grid, bool record_dirty) {
+                                   DiskTileGrid<GridCell>& grid, bool record_dirty) {
     const float half_b = 0.5f * cfg_.track_width_m;
     const float dx_lat = -std::sin(pose.yaw) * half_b;
     const float dy_lat =  std::cos(pose.yaw) * half_b;
@@ -228,7 +274,7 @@ void TerrainMapper::fuseWheelLayer(const PosePayload& pose, const Classification
         int gx = 0, gy = 0;
         if (!worldToGrid(wheels[w][0], wheels[w][1], gx, gy)) continue;
 
-        GridCell& cell = grid[gy * kGridDim + gx];
+        GridCell& cell = grid.at(gx, gy);
         if (!(cell.flags & kFlagVisitedWheel) && record_dirty) {
             wheel_crossed_count_++;
         }
@@ -236,16 +282,16 @@ void TerrainMapper::fuseWheelLayer(const PosePayload& pose, const Classification
 
         if ((cell.flags & kFlagVisitedTof) && !std::isnan(cell.height_m) && cell.variance_m2 < 0.005f) {
             float z_err = cell.height_m - pose.z;
-            z_drift_offset_m_ += 0.02f * z_err;
+            if (record_dirty && cls.confidence == 0) z_drift_offset_m_ += 0.02f * z_err;
         } else if (std::isnan(cell.height_m)) {
             cell.height_m    = pose.z;
             cell.variance_m2 = 0.0025f;
             if (record_dirty) mapped_cell_count_++;
         }
 
-        if (cell.roughness_g == 0.0f) {
+        if (cls.confidence > 0 && cell.roughness_g == 0.0f) {
             cell.roughness_g = cls.vibration_rms_g;
-        } else {
+        } else if (cls.confidence > 0) {
             cell.roughness_g = 0.3f * cls.vibration_rms_g + 0.7f * cell.roughness_g;
         }
 
@@ -269,171 +315,107 @@ void TerrainMapper::fuseWheelLayer(const PosePayload& pose, const Classification
     }
 }
 
-void TerrainMapper::detectStepsAndObstacles(std::vector<GridCell>& grid) const {
-    constexpr int dx[8] = {-1, 0, 1, -1, 1, -1, 0, 1};
-    constexpr int dy[8] = {-1, -1, -1, 0, 0, 1, 1, 1};
-
-    for (int y = 1; y < kGridDim - 1; ++y) {
-        for (int x = 1; x < kGridDim - 1; ++x) {
-            GridCell& c = grid[y * kGridDim + x];
-            if (std::isnan(c.height_m)) continue;
-
-            for (int k = 0; k < 8; ++k) {
-                const GridCell& nb = grid[(y + dy[k]) * kGridDim + (x + dx[k])];
-                if (!std::isnan(nb.height_m) &&
-                    std::fabs(c.height_m - nb.height_m) > cfg_.step_thresh_m) {
-                    c.flags |= kFlagObstacle;
-                    break;
-                }
-            }
-        }
+bool TerrainMapper::isObstacle(DiskTileGrid<GridCell>& grid, int x, int y, const GridCell& c) const {
+    if (c.flags & kFlagUs100Hit) return true;
+    for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
+        if (!dx && !dy) continue;
+        GridCell nb;
+        if (grid.read(x + dx, y + dy, nb) && std::fabs(c.height_m - nb.height_m) > cfg_.step_thresh_m)
+            return true;
     }
+    return false;
 }
 
 void TerrainMapper::applyReturnToStartCorrection(float target_end_x, float target_end_y, float target_end_z) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (all_poses_.size() < 2) return;
-
-    const PosePayload& last = all_poses_.back();
-    const float err_x = last.x - target_end_x;
-    const float err_y = last.y - target_end_y;
-    const float err_z = last.z - target_end_z;
-
-    std::cout << "[MAP] Return-to-Start Loop Drift Error: dx=" << err_x
-              << "m, dy=" << err_y << "m, dz=" << err_z
-              << "m (3D norm=" << std::sqrt(err_x * err_x + err_y * err_y + err_z * err_z) << "m)\n";
-
-    pose_ring_.clear();
-    corrected_grid_.assign(kGridDim * kGridDim, GridCell{});
-
-    const uint64_t t_start = all_poses_.front().timestamp_us;
-    const double t_span = static_cast<double>(last.timestamp_us - t_start);
-    if (t_span <= 0.0) return;
-
-    size_t cls_idx = 0;
-    for (const auto& raw_p : all_poses_) {
-        float frac = static_cast<float>((raw_p.timestamp_us - t_start) / t_span);
-        PosePayload cp = raw_p;
-        cp.x -= frac * err_x;
-        cp.y -= frac * err_y;
-        cp.z -= frac * err_z;
-        pose_ring_.push_back(cp);
-
-        while (cls_idx + 1 < all_classes_.size() &&
-               all_classes_[cls_idx + 1].timestamp_us <= cp.timestamp_us) {
-            cls_idx++;
+    if (all_poses_.size() < 2 || !std::isfinite(target_end_x) || !std::isfinite(target_end_y) || !std::isfinite(target_end_z)) return;
+    const auto first = all_poses_.at(0);
+    const auto last = all_poses_.at(all_poses_.size() - 1);
+    if (last.timestamp_us <= first.timestamp_us) return;
+    const double span = static_cast<double>(last.timestamp_us - first.timestamp_us);
+    auto corrected = [&](PosePayload p) {
+        const float f = static_cast<float>((p.timestamp_us - first.timestamp_us) / span);
+        p.x -= f * (last.x - target_end_x);
+        p.y -= f * (last.y - target_end_y);
+        p.z -= f * (last.z - target_end_z);
+        return p;
+    };
+    // Binary search on disk; no full trajectory is retained in RAM.
+    auto lookup = [&](uint64_t ts, PosePayload& out) {
+        if (ts < first.timestamp_us || ts > last.timestamp_us) return false;
+        uint64_t lo = 0, hi = all_poses_.size();
+        while (lo < hi) {
+            uint64_t mid = lo + (hi - lo) / 2;
+            if (all_poses_.at(mid).timestamp_us < ts) lo = mid + 1; else hi = mid;
         }
-        if (!all_classes_.empty()) {
-            fuseWheelLayer(cp, all_classes_[cls_idx], corrected_grid_, false);
-        }
+        auto b = corrected(all_poses_.at(lo));
+        if (b.timestamp_us == ts) { out = b; return true; }
+        if (!lo) return false;
+        auto a = corrected(all_poses_.at(lo - 1));
+        uint64_t gap = b.timestamp_us - a.timestamp_us;
+        if (!gap || gap > 100000) return false;
+        float f = static_cast<float>(static_cast<double>(ts - a.timestamp_us) / gap);
+        out = a; out.timestamp_us = ts;
+        out.x += f*(b.x-a.x); out.y += f*(b.y-a.y); out.z += f*(b.z-a.z);
+        out.yaw = lerpAngleRad(a.yaw, b.yaw, f);
+        out.pitch += f*(b.pitch-a.pitch); out.roll += f*(b.roll-a.roll);
+        out.speed += f*(b.speed-a.speed); out.slip_score += f*(b.slip_score-a.slip_score);
+        return true;
+    };
+    corrected_ready_ = false;
+    corrected_grid_.clear();
+    for (uint64_t i = 0; i < all_poses_.size(); ++i)
+        fuseWheelLayer(corrected(all_poses_.at(i)), ClassificationEvent{}, corrected_grid_, false);
+    for (uint64_t i = 0; i < all_classes_.size(); ++i) {
+        const auto ev = all_classes_.at(i); PosePayload p{};
+        if (lookup(ev.timestamp_us, p)) fuseWheelLayer(p, ev, corrected_grid_, false);
     }
-
-    for (const auto& tof : all_tofs_) {
-        PosePayload interp{};
-        if (interpolatePose(tof.timestamp_us, interp)) {
-            fuseTofIntoGrid(tof, interp, corrected_grid_, false);
-        }
+    for (uint64_t i = 0; i < all_tofs_.size(); ++i) {
+        const auto tof = all_tofs_.at(i); PosePayload p{};
+        if (lookup(tof.timestamp_us, p)) fuseTofIntoGrid(tof, p, corrected_grid_, false);
     }
-    detectStepsAndObstacles(corrected_grid_);
+    corrected_grid_.flush();
+    corrected_ready_ = true;
 }
 
 bool TerrainMapper::exportPlyAndCsv(const std::string& base_path, bool use_corrected) {
-    std::vector<GridCell> snapshot;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!use_corrected) detectStepsAndObstacles(raw_grid_);
-        snapshot = use_corrected ? corrected_grid_ : raw_grid_;
-    }
-
-    std::ofstream csv(base_path + ".csv");
-    if (!csv.is_open()) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (use_corrected && !corrected_ready_) return false;
+    auto& grid = use_corrected ? corrected_grid_ : raw_grid_;
+    grid.flush();
+    all_poses_.flush(); all_tofs_.flush(); all_classes_.flush();
+    const std::string csv_tmp = base_path + ".csv.tmp", ply_tmp = base_path + ".ply.tmp";
+    struct Cleanup {
+        const std::string& a; const std::string& b;
+        ~Cleanup() { std::remove(a.c_str()); std::remove(b.c_str()); }
+    } cleanup{csv_tmp, ply_tmp};
+    uint64_t count = 0;
+    grid.visit([&](int, int, const GridCell&) { ++count; });
+    std::ofstream csv(csv_tmp), ply(ply_tmp);
+    if (!csv || !ply) return false;
     csv << "grid_x,grid_y,world_x_m,world_y_m,height_m,variance_m2,roughness_g,class_id,confidence_pct,visited,low_conf,obstacle,us100_hit\n";
-
-    struct Vertex { float x, y, z; uint8_t r, g, b; };
-    std::vector<Vertex> vertices;
-    std::vector<int32_t> vertex_idx_map(kGridDim * kGridDim, -1);
-
-    for (int gy = 0; gy < kGridDim; ++gy) {
-        for (int gx = 0; gx < kGridDim; ++gx) {
-            const GridCell& c = snapshot[gy * kGridDim + gx];
-            if (std::isnan(c.height_m)) continue;
-
-            const float wx = (gx - kOriginIdx + 0.5f) * kCellSizeM;
-            const float wy = (gy - kOriginIdx + 0.5f) * kCellSizeM;
-            const bool is_obs   = (c.flags & kFlagObstacle) != 0;
-            const bool is_low   = (c.flags & kFlagLowConf) != 0;
-            const bool is_us    = (c.flags & kFlagUs100Hit) != 0;
-            const bool is_wheel = (c.flags & kFlagVisitedWheel) != 0;
-
-            csv << gx << "," << gy << ","
-                << std::fixed << std::setprecision(4)
-                << wx << "," << wy << "," << c.height_m << ","
-                << c.variance_m2 << "," << c.roughness_g << ","
-                << static_cast<int>(c.dominant_class) << ","
-                << static_cast<int>(c.confidence_pct) << ","
-                << (is_wheel ? 2 : 1) << ","
-                << (is_low ? 1 : 0) << ","
-                << (is_obs ? 1 : 0) << ","
-                << (is_us ? 1 : 0) << "\n";
-
-            uint8_t cls = (c.dominant_class < 6) ? c.dominant_class : 5;
-            uint8_t r = kSurfaceColors[cls][0];
-            uint8_t g = kSurfaceColors[cls][1];
-            uint8_t b = kSurfaceColors[cls][2];
-            if (is_obs) { r = 244; g = 63; b = 94; }
-
-            vertex_idx_map[gy * kGridDim + gx] = static_cast<int32_t>(vertices.size());
-            vertices.push_back({wx, wy, c.height_m, r, g, b});
-        }
-    }
-    csv.close();
-
-    struct Tri { int32_t i0, i1, i2; };
-    std::vector<Tri> faces;
-    for (int gy = 0; gy < kGridDim - 1; ++gy) {
-        for (int gx = 0; gx < kGridDim - 1; ++gx) {
-            int32_t v00 = vertex_idx_map[gy * kGridDim + gx];
-            int32_t v10 = vertex_idx_map[gy * kGridDim + (gx + 1)];
-            int32_t v11 = vertex_idx_map[(gy + 1) * kGridDim + (gx + 1)];
-            int32_t v01 = vertex_idx_map[(gy + 1) * kGridDim + gx];
-            if (v00 >= 0 && v10 >= 0 && v11 >= 0 && v01 >= 0) {
-                faces.push_back({v00, v10, v11});
-                faces.push_back({v00, v11, v01});
-            }
-        }
-    }
-
-    std::ofstream ply(base_path + ".ply");
-    if (!ply.is_open()) return false;
-
-    ply << "ply\n"
-        << "format ascii 1.0\n"
-        << "comment Project NEUMA 5cm x 5cm Proprioceptive + ToF Terrain Map\n"
-        << "element vertex " << vertices.size() << "\n"
-        << "property float x\n"
-        << "property float y\n"
-        << "property float z\n"
-        << "property uchar red\n"
-        << "property uchar green\n"
-        << "property uchar blue\n"
-        << "element face " << faces.size() << "\n"
-        << "property list uchar int vertex_indices\n"
-        << "end_header\n";
-
-    for (const auto& v : vertices) {
-        ply << std::fixed << std::setprecision(4)
-            << v.x << " " << v.y << " " << v.z << " "
-            << static_cast<int>(v.r) << " "
-            << static_cast<int>(v.g) << " "
-            << static_cast<int>(v.b) << "\n";
-    }
-    for (const auto& f : faces) {
-        ply << "3 " << f.i0 << " " << f.i1 << " " << f.i2 << "\n";
-    }
-    ply.close();
-
-    std::cout << "[EXPORT] Wrote " << vertices.size() << " vertices (" << faces.size()
-              << " faces) to " << base_path << ".ply and .csv\n";
+    ply << "ply\nformat ascii 1.0\ncomment NEUMA sparse 5cm mission point cloud\n"
+        << "element vertex " << count << "\nproperty float x\nproperty float y\nproperty float z\n"
+        << "property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n";
+    csv << std::fixed << std::setprecision(4);
+    ply << std::fixed << std::setprecision(4);
+    grid.visit([&](int gx, int gy, const GridCell& c) {
+        const float wx = (gx - kOriginIdx + 0.5f) * kCellSizeM;
+        const float wy = (gy - kOriginIdx + 0.5f) * kCellSizeM;
+        const bool obs = isObstacle(grid, gx, gy, c);
+        csv << gx << ',' << gy << ',' << wx << ',' << wy << ',' << c.height_m << ','
+            << c.variance_m2 << ',' << c.roughness_g << ',' << int(c.dominant_class) << ','
+            << int(c.confidence_pct) << ',' << ((c.flags & kFlagVisitedWheel) ? 2 : 1) << ','
+            << bool(c.flags & kFlagLowConf) << ',' << obs << ',' << bool(c.flags & kFlagUs100Hit) << '\n';
+        const auto* color = kSurfaceColors[std::min<int>(c.dominant_class, 5)];
+        ply << wx << ' ' << wy << ' ' << c.height_m << ' '
+            << int(obs ? 244 : color[0]) << ' ' << int(obs ? 63 : color[1]) << ' ' << int(obs ? 94 : color[2]) << '\n';
+    });
+    csv.close(); ply.close();
+    if (!csv || !ply) return false;
+    if (std::rename(csv_tmp.c_str(), (base_path + ".csv").c_str()) != 0 ||
+        std::rename(ply_tmp.c_str(), (base_path + ".ply").c_str()) != 0) return false;
+    std::cout << "[EXPORT] " << count << " points, " << grid.tiles() << " sparse tiles -> " << base_path << "\n";
     return true;
 }
 

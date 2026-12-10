@@ -6,6 +6,9 @@
 #include <string>
 #include <mutex>
 #include "protocol_defs.hpp"
+#include "disk_tile_grid.hpp"
+#include "mission_journal.hpp"
+#include "experimental_loop_closure.hpp"
 
 namespace neuma {
 
@@ -37,6 +40,7 @@ struct MapperConfig {
     float track_width_m     = 0.1450f; // Match ESP32-S3 cfg::kTrackWidthM (center-to-center of 48 mm tires)
     float step_thresh_m     = 0.025f;
     float min_class_conf    = 0.55f;
+    bool experimental_loop_closure = false;
 };
 
 class TerrainMapper {
@@ -45,7 +49,7 @@ public:
     static constexpr float kCellSizeM = 0.05f; // 5 cm x 5 cm
     static constexpr int   kOriginIdx = kGridDim / 2;
 
-    explicit TerrainMapper(const MapperConfig& cfg = MapperConfig{});
+    explicit TerrainMapper(const MapperConfig& cfg = MapperConfig{}, const std::string& storage_root = "/tmp");
 
     void ingestPose(const PosePayload& pose);
     void ingestClassification(const ClassificationEvent& ev);
@@ -55,28 +59,36 @@ public:
                                       float target_end_y = 0.0f,
                                       float target_end_z = 0.0f);
 
+    void flushMission() { std::lock_guard<std::mutex> lock(mutex_); raw_grid_.flush(); all_poses_.flush(); all_tofs_.flush(); all_classes_.flush(); }
     bool exportPlyAndCsv(const std::string& base_path, bool use_corrected = false);
 
     // Drains up to `max_count` modified 5cm cells for live WebSocket dashboard streaming
     std::vector<CellDelta> popDirtyCells(size_t max_count = 64);
 
-    uint32_t mappedCellCount() const noexcept { return mapped_cell_count_; }
-    uint32_t wheelCrossedCount() const noexcept { return wheel_crossed_count_; }
-    float    zDriftOffsetM() const noexcept { return z_drift_offset_m_; }
+    uint32_t mappedCellCount() const { std::lock_guard<std::mutex> lock(mutex_); return mapped_cell_count_; }
+    uint32_t wheelCrossedCount() const { std::lock_guard<std::mutex> lock(mutex_); return wheel_crossed_count_; }
+    uint64_t dirtyDrops() const { std::lock_guard<std::mutex> lock(mutex_); return dirty_drops_; }
+    std::string missionPath() const { return mission_dir_.string(); }
+    size_t tileCount() const { std::lock_guard<std::mutex> lock(mutex_); return raw_grid_.tiles(); }
+    float zDriftOffsetM() const { std::lock_guard<std::mutex> lock(mutex_); return z_drift_offset_m_; }
 
 private:
     bool interpolatePose(uint64_t timestamp_us, PosePayload& out_pose) const;
     void fuseTofIntoGrid(const TofPayload& tof, const PosePayload& pose,
-                         std::vector<GridCell>& grid, bool record_dirty);
+                         DiskTileGrid<GridCell>& grid, bool record_dirty);
     void fuseWheelLayer(const PosePayload& pose, const ClassificationEvent& cls,
-                        std::vector<GridCell>& grid, bool record_dirty);
-    void detectStepsAndObstacles(std::vector<GridCell>& grid) const;
+                        DiskTileGrid<GridCell>& grid, bool record_dirty);
+    bool isObstacle(DiskTileGrid<GridCell>& grid, int x, int y, const GridCell& cell) const;
     void pushDirtyCell(int gx, int gy, const GridCell& c);
 
     static bool worldToGrid(float wx, float wy, int& gx, int& gy) noexcept {
+        // Signed cell coordinates use the legacy +200 origin offset. Keep
+        // generous numeric limits to guard malformed poses and int overflow.
+        if (!std::isfinite(wx) || !std::isfinite(wy) || std::fabs(wx) > 100000.0f || std::fabs(wy) > 100000.0f)
+            return false;
         gx = static_cast<int>(std::floor(wx / kCellSizeM)) + kOriginIdx;
         gy = static_cast<int>(std::floor(wy / kCellSizeM)) + kOriginIdx;
-        return (gx >= 0 && gx < kGridDim && gy >= 0 && gy < kGridDim);
+        return true;
     }
 
     MapperConfig cfg_;
@@ -88,15 +100,19 @@ private:
     mutable std::mutex mutex_;
     std::deque<PosePayload> pose_ring_;
     std::deque<CellDelta>   dirty_cells_;
+    uint64_t dirty_drops_{0};
     ClassificationEvent     latest_class_{};
     bool has_class_{false};
 
-    std::vector<PosePayload>         all_poses_;
-    std::vector<TofPayload>          all_tofs_;
-    std::vector<ClassificationEvent> all_classes_;
+    std::filesystem::path mission_dir_;
+    DiskTileGrid<GridCell> raw_grid_;
+    DiskTileGrid<GridCell> corrected_grid_;
+    MissionJournal<PosePayload> all_poses_;
+    MissionJournal<TofPayload> all_tofs_;
+    MissionJournal<ClassificationEvent> all_classes_;
+    bool corrected_ready_{false};
+    ExperimentalLoopClosure loop_detector_;
 
-    std::vector<GridCell> raw_grid_;
-    std::vector<GridCell> corrected_grid_;
 };
 
 } // namespace neuma

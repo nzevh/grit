@@ -56,13 +56,14 @@ public:
 
         while (read_idx < len) {
             uint8_t code = input[read_idx];
-            if (code == 0 || read_idx + code > len + 1) {
+            if (code == 0 || code > len - read_idx) {
                 return 0;
             }
             read_idx++;
 
             for (uint8_t i = 1; i < code; ++i) {
                 if (write_idx >= out_capacity) return 0;
+                if (input[read_idx] == 0) return 0;
                 output[write_idx++] = input[read_idx++];
             }
             if (code < 0xFF && read_idx < len) {

@@ -118,8 +118,20 @@ inline constexpr float    kMotorGearRatio       = 20.0f;   // Output shaft = 13 
 inline constexpr float    kEncoderOutputPpr     = kEncoderMotorPpr * kMotorGearRatio; // 260.0 PPR
 inline constexpr float    kEncoderCountsPerRev  = kEncoderOutputPpr * 4.0f;           // 1040.0 X4 PCNT counts/rev
 inline constexpr float    kMetersPerCount       = (3.14159265358979323846f * kWheelDiameterM) / kEncoderCountsPerRev;
+static_assert(kWheelDiameterM > 0.02f && kWheelDiameterM < 0.25f, "Wheel diameter outside supported range");
+static_assert(kTrackWidthM > 0.02f && kTrackWidthM < 1.0f, "Track width outside supported range");
+static_assert(kEncoderCountsPerRev > 0, "Encoder count must be positive");
 inline constexpr float    kMaxWheelSpeedMps     = 0.80f;
 inline constexpr uint64_t kCmdWatchdogTimeoutUs = 300000ULL;
+// Maximum age of the newest valid IMU sample before motion is inhibited.
+inline constexpr uint64_t kImuFreshnessTimeoutUs = 100000ULL;
+// Experimental covariance values require measured calibration before enabling.
+inline constexpr bool kEnableExperimentalEkf = false;
+// Existing PI coefficients are adjustable at rebuild, not auto-tuned on unassembled hardware.
+inline constexpr float kMotorKp = 1.8f;
+inline constexpr float kMotorKi = 4.5f;
+inline constexpr float kEncoderVelocityAlpha = 0.18f;
+static_assert(kMotorKp >= 0 && kMotorKi >= 0 && kEncoderVelocityAlpha > 0 && kEncoderVelocityAlpha <= 1);
 inline constexpr float    kCurrentEmaAlpha      = 0.15f;
 
 // Wi-Fi Credentials & UDP Telemetry Target

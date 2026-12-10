@@ -49,16 +49,18 @@ public:
 
     float targetLeftSpeed()  const noexcept { return target_v_[WHEEL_FL]; }
     float targetRightSpeed() const noexcept { return target_v_[WHEEL_FR]; }
+    bool healthy() const noexcept { return initialized_ && !fault_latched_; }
     size_t activeWheelCount() const noexcept { return cfg::kNumDriveWheels; }
 
 private:
     static esp_err_t setupQuadraturePcnt(gpio_num_t pin_a, gpio_num_t pin_b, pcnt_unit_handle_t& unit);
-    void readEncoderDeltas(int32_t out_deltas[4]);
+    bool readEncoderDeltas(int32_t out_deltas[4]);
+    void latchFault();
     void writeZkBm1Channel(size_t hw_motor_idx, float duty_norm);
 
     pcnt_unit_handle_t pcnt_[4]{nullptr, nullptr, nullptr, nullptr};
     int     last_count_[4]{0, 0, 0, 0};
-    int32_t total_counts_[4]{0, 0, 0, 0};
+    int64_t total_counts_[4]{0, 0, 0, 0};
 
     float meters_per_count_{0.0001449966f}; // pi * 0.0480 / 1040.0
     float target_v_[4]{0.0f, 0.0f, 0.0f, 0.0f};
@@ -66,6 +68,7 @@ private:
     float integral_[4]{0.0f, 0.0f, 0.0f, 0.0f};
     float last_duty_[4]{0.0f, 0.0f, 0.0f, 0.0f};
     bool  initialized_{false};
+    bool fault_latched_{false};
 };
 
 } // namespace robot

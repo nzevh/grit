@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <cmath>
 #include "driver/uart.h"
 #include "esp_timer.h"
 #include "cobs.hpp"
@@ -16,7 +17,9 @@ enum class MsgType : uint8_t {
     CLASS    = 0x04,
     STATUS   = 0x05,
     SYS_DIAG = 0x06,
-    IMU_RAW  = 0x07
+    IMU_RAW  = 0x07,
+    CMD_CHALLENGE = 0x08, // UDP only
+    SENSOR_DETAIL = 0x09  // UDP only, additive diagnostics
 };
 
 #pragma pack(push, 1)
@@ -27,6 +30,19 @@ struct TofPayload {
     uint16_t us100_mm;
     int8_t   us100_temp_c;
 };
+
+// Additive sensor diagnostics; existing SYS_DIAG remains unchanged.
+struct SensorDetailPayload {
+    uint64_t timestamp_us;
+    uint8_t enabled_mask; // bits: IMU, magnetometer, US-100, ToF, drive
+    uint8_t valid_mask;   // same bits, plus bit5 = US-100 temperature
+    uint8_t ina_enabled_mask;
+    uint8_t ina_online_mask;
+    float ina_signed_a[4];
+    float ina_bus_v[4];
+    uint32_t age_ms[4];  // IMU, magnetometer, US distance, US temperature; UINT32_MAX = never
+};
+static_assert(sizeof(SensorDetailPayload) == 60);
 
 struct ClassPayload {
     uint64_t window_timestamp_us;
@@ -128,14 +144,24 @@ public:
         size_t enc_len = espp::Cobs::encode_packet(raw_view, enc_view); // Automatically deduces full 1640-byte extent
 
         if (enc_len == 0) return false;
-        return uart_write_bytes(cfg::kLuckfoxUartPort, tx_enc_buf_, enc_len) == static_cast<int>(enc_len);
+        const uint64_t tx_time = static_cast<uint64_t>(esp_timer_get_time());
+        if (uart_write_bytes(cfg::kLuckfoxUartPort, tx_enc_buf_, enc_len) != static_cast<int>(enc_len)) {
+            ++dropped_frames_; return false;
+        }
+        ++tx_frames_;
+        if (type == MsgType::WINDOW && payload_len >= sizeof(uint64_t)) {
+            uint64_t ts;
+            std::memcpy(&ts, payload, sizeof(ts));
+            win_tx_table_[win_tx_idx_++ % 8] = {ts, tx_time};
+        }
+        return true;
     }    
 
     bool pollClassResult(ClassPayload& out_class, uint32_t& out_true_link_rtt_us) {
         uint8_t byte = 0;
         while (uart_read_bytes(cfg::kLuckfoxUartPort, &byte, 1, 0) == 1) {
             if (byte == 0x00) {
-                if (rx_len_ > 5) {
+                if (!discard_rx_ && rx_len_ > 5) {
                     uint8_t decoded[64];
                     
                     const std::span<const uint8_t> rx_view  = std::span<const uint8_t>(rx_buf_).first(rx_len_);
@@ -150,12 +176,16 @@ public:
                         if (rx_crc == crc16Ccitt(decoded, dec_len - 2)) {
                             const uint64_t rx_now_us = static_cast<uint64_t>(esp_timer_get_time());
                             std::memcpy(&out_class, &decoded[3], sizeof(ClassPayload));
+                            if (out_class.class_id >= 5 || !std::isfinite(out_class.confidence) ||
+                                out_class.confidence < 0 || out_class.confidence > 1) {
+                                ++dropped_frames_; continue;
+                            }
                             rx_class_count_++;
 
                             // Lookup when this WINDOW was actually transmitted on UART1
-                            out_true_link_rtt_us = static_cast<uint32_t>(rx_now_us - out_class.window_timestamp_us);
+                            out_true_link_rtt_us = 0; // unknown unless a matching transmitted window exists
                             for (const auto& entry : win_tx_table_) {
-                                if (entry.window_ts_us == out_class.window_timestamp_us && rx_now_us >= entry.tx_wall_us) {
+                                if (entry.tx_wall_us && entry.window_ts_us == out_class.window_timestamp_us && rx_now_us >= entry.tx_wall_us) {
                                     out_true_link_rtt_us = static_cast<uint32_t>(rx_now_us - entry.tx_wall_us);
                                     break;
                                 }
@@ -167,11 +197,14 @@ public:
                     }
                 }
                 rx_len_ = 0;
+                discard_rx_ = false;
             } else {
+                if (discard_rx_) continue;
                 if (rx_len_ < sizeof(rx_buf_)) {
                     rx_buf_[rx_len_++] = byte;
                 } else {
                     rx_len_ = 0;
+                    discard_rx_ = true;
                     dropped_frames_++;
                 }
             }
@@ -191,6 +224,7 @@ private:
     uint16_t tx_seq_{0};
     uint8_t  rx_buf_[128]{};
     size_t   rx_len_{0};
+    bool discard_rx_{false};
     uint32_t tx_frames_{0};
     uint32_t rx_class_count_{0};
     uint32_t dropped_frames_{0};
